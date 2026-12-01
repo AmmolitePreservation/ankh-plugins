@@ -3,6 +3,7 @@
 #include "direct3D8.h"
 #include "direct3D9.h"
 #include "framePacer.h"
+#include "gameLoading.h"
 #include "hookRegistry.h"
 #include "methodTable.h"
 #include "sessionLog.h"
@@ -19,16 +20,22 @@ static SwapBuffersFunction originalSwapBuffers = nullptr;
 
 static thread_local unsigned presentDepth = 0;
 
+static void paceGameFrame() {
+  if (!isGameLoading()) {
+    paceFrame();
+  }
+}
+
 // An OpenGL game presents with SwapBuffers.
 static BOOL WINAPI swapBuffersDetour(HDC deviceContext) {
-  paceFrame();
+  paceGameFrame();
   return originalSwapBuffers(deviceContext);
 }
 
 static HRESULT STDMETHODCALLTYPE presentDetour(IDirect3DDevice9* device, const RECT* source, const RECT* destination,
     HWND overrideWindow, const RGNDATA* dirtyRegion) {
   if (presentDepth == 0) {
-    paceFrame();
+    paceGameFrame();
   }
   presentDepth++;
   const HRESULT result = originalPresent(device, source, destination, overrideWindow, dirtyRegion);
@@ -39,7 +46,7 @@ static HRESULT STDMETHODCALLTYPE presentDetour(IDirect3DDevice9* device, const R
 static HRESULT STDMETHODCALLTYPE swapChainPresentDetour(IDirect3DSwapChain9* swapChain, const RECT* source,
     const RECT* destination, HWND overrideWindow, const RGNDATA* dirtyRegion, DWORD flags) {
   if (presentDepth == 0) {
-    paceFrame();
+    paceGameFrame();
   }
   presentDepth++;
   const HRESULT result = originalSwapChainPresent(swapChain, source, destination, overrideWindow, dirtyRegion, flags);
@@ -62,7 +69,7 @@ static void onDirect3DCreated(IDirect3D9* direct3D) {
 
 static HRESULT STDMETHODCALLTYPE present8Detour(void* device, const RECT* source, const RECT* destination, HWND overrideWindow,
     const void* dirtyRegion) {
-  paceFrame();
+  paceGameFrame();
   return originalPresent8(device, source, destination, overrideWindow, dirtyRegion);
 }
 
