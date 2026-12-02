@@ -15,7 +15,7 @@ exitSeconds = 10
 otherBuildFolderName = "fixtureInstallOtherBuild"
 otherTimeDateStamp = 0x5A5A5A5A
 loadedPluginLogs = ["database-dao", "display-guard", "display-report", "echo", "frame-control", "loader", "memory-trim",
-  "module-probe", "stability-guard"]
+  "module-probe", "resource-report", "stability-guard"]
 
 
 def setTimeDateStamp(executablePath, timeDateStamp):
