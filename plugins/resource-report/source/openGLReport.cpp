@@ -76,16 +76,50 @@ DrawArraysFunction originalDrawArrays = nullptr;
 BeginFunction originalBegin = nullptr;
 CallListFunction originalCallList = nullptr;
 CallListsFunction originalCallLists = nullptr;
-CompressedTexImage2DFunction realCompressedTexImage2D = nullptr;
-DrawRangeElementsFunction realDrawRangeElements = nullptr;
-ActiveTextureFunction realActiveTexture = nullptr;
-BindNameFunction realBindBuffer = nullptr;
-BufferDataFunction realBufferData = nullptr;
-BufferSubDataFunction realBufferSubData = nullptr;
-DeleteNamesFunction realDeleteBuffers = nullptr;
-BindNameFunction realBindRenderbuffer = nullptr;
-RenderbufferStorageFunction realRenderbufferStorage = nullptr;
-DeleteNamesFunction realDeleteRenderbuffers = nullptr;
+typedef HGLRC (WINAPI* GetCurrentContextFunction)();
+GetCurrentContextFunction getCurrentContext = nullptr;
+
+enum ExtensionSlot {
+  compressedTexImage2DSlot,
+  drawRangeElementsSlot,
+  activeTextureSlot,
+  bindBufferSlot,
+  bufferDataSlot,
+  bufferSubDataSlot,
+  deleteBuffersSlot,
+  bindRenderbufferSlot,
+  renderbufferStorageSlot,
+  deleteRenderbuffersSlot,
+  extensionSlotCount
+};
+
+// wglGetProcAddress may give each context its own address for a function, and a game may call one it asked for in
+// another context of the same pixel format; the address asked for in the current context is called, else the latest.
+struct ExtensionAddresses {
+  std::vector<std::pair<HGLRC, PROC>> byContext;
+  PROC latest = nullptr;
+};
+
+SRWLOCK extensionLock = SRWLOCK_INIT;
+ExtensionAddresses extensionAddresses[extensionSlotCount];
+
+template <typename Function>
+Function realFunction(ExtensionSlot slot) {
+  const HGLRC context = getCurrentContext();
+  AcquireSRWLockShared(&extensionLock);
+  const ExtensionAddresses& addresses = extensionAddresses[slot];
+  PROC address = addresses.latest;
+  for (const auto& entry : addresses.byContext) {
+    if (entry.first == context) {
+      address = entry.second;
+    }
+  }
+  ReleaseSRWLockShared(&extensionLock);
+  if (address == nullptr) {
+    fatalError("an OpenGL extension function was called before wglGetProcAddress gave it");
+  }
+  return reinterpret_cast<Function>(address);
+}
 
 class StateLock {
 public:
@@ -240,7 +274,7 @@ void APIENTRY texSubImage2DDetour(GLenum target, GLint level, GLint x, GLint y, 
 
 void APIENTRY compressedTexImage2DDetour(GLenum target, GLint level, GLenum internalFormat, GLsizei width, GLsizei height,
     GLint border, GLsizei imageSize, const void* data) {
-  realCompressedTexImage2D(target, level, internalFormat, width, height, border, imageSize, data);
+  realFunction<CompressedTexImage2DFunction>(compressedTexImage2DSlot)(target, level, internalFormat, width, height, border, imageSize, data);
   recordTextureImage(target, level, static_cast<GLint>(internalFormat), width, height, static_cast<size_t>(imageSize));
   countTextureUpload(static_cast<size_t>(imageSize));
 }
@@ -271,7 +305,7 @@ void APIENTRY drawArraysDetour(GLenum mode, GLint first, GLsizei count) {
 
 void APIENTRY drawRangeElementsDetour(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void* indices) {
   countDrawCall();
-  realDrawRangeElements(mode, start, end, count, type, indices);
+  realFunction<DrawRangeElementsFunction>(drawRangeElementsSlot)(mode, start, end, count, type, indices);
 }
 
 void APIENTRY beginDetour(GLenum mode) {
@@ -300,7 +334,7 @@ void APIENTRY activeTextureDetour(GLenum texture) {
     StateLock lock;
     activeUnit = unit;
   }
-  realActiveTexture(texture);
+  realFunction<ActiveTextureFunction>(activeTextureSlot)(texture);
 }
 
 void APIENTRY bindBufferDetour(GLenum target, GLuint name) {
@@ -308,11 +342,11 @@ void APIENTRY bindBufferDetour(GLenum target, GLuint name) {
     StateLock lock;
     boundBuffers[target] = name;
   }
-  realBindBuffer(target, name);
+  realFunction<BindNameFunction>(bindBufferSlot)(target, name);
 }
 
 void APIENTRY bufferDataDetour(GLenum target, ptrdiff_t size, const void* data, GLenum usage) {
-  realBufferData(target, size, data, usage);
+  realFunction<BufferDataFunction>(bufferDataSlot)(target, size, data, usage);
   {
     StateLock lock;
     const GLuint name = boundBuffers[target];
@@ -331,13 +365,13 @@ void APIENTRY bufferDataDetour(GLenum target, ptrdiff_t size, const void* data, 
 }
 
 void APIENTRY bufferSubDataDetour(GLenum target, ptrdiff_t offset, ptrdiff_t size, const void* data) {
-  realBufferSubData(target, offset, size, data);
+  realFunction<BufferSubDataFunction>(bufferSubDataSlot)(target, offset, size, data);
   countBufferUpload(static_cast<size_t>(size));
 }
 
 void APIENTRY deleteBuffersDetour(GLsizei count, const GLuint* names) {
   deleteNames(buffers, count, names, &changeLiveBuffers);
-  realDeleteBuffers(count, names);
+  realFunction<DeleteNamesFunction>(deleteBuffersSlot)(count, names);
 }
 
 void APIENTRY bindRenderbufferDetour(GLenum target, GLuint name) {
@@ -345,11 +379,11 @@ void APIENTRY bindRenderbufferDetour(GLenum target, GLuint name) {
     StateLock lock;
     boundRenderbuffer = name;
   }
-  realBindRenderbuffer(target, name);
+  realFunction<BindNameFunction>(bindRenderbufferSlot)(target, name);
 }
 
 void APIENTRY renderbufferStorageDetour(GLenum target, GLenum internalFormat, GLsizei width, GLsizei height) {
-  realRenderbufferStorage(target, internalFormat, width, height);
+  realFunction<RenderbufferStorageFunction>(renderbufferStorageSlot)(target, internalFormat, width, height);
   const size_t bytes = openGLImageBytes(static_cast<int>(internalFormat), width, height);
   {
     StateLock lock;
@@ -367,49 +401,60 @@ void APIENTRY renderbufferStorageDetour(GLenum target, GLenum internalFormat, GL
 
 void APIENTRY deleteRenderbuffersDetour(GLsizei count, const GLuint* names) {
   deleteNames(renderbuffers, count, names, &changeLiveRenderTargets);
-  realDeleteRenderbuffers(count, names);
+  realFunction<DeleteNamesFunction>(deleteRenderbuffersSlot)(count, names);
 }
 
 struct ExtensionWrapper {
   const char* name;
-  void** real;
+  ExtensionSlot slot;
   PROC detour;
 };
 
 const ExtensionWrapper extensionWrappers[] = {
-  { "glCompressedTexImage2D", reinterpret_cast<void**>(&realCompressedTexImage2D), reinterpret_cast<PROC>(&compressedTexImage2DDetour) },
-  { "glCompressedTexImage2DARB", reinterpret_cast<void**>(&realCompressedTexImage2D), reinterpret_cast<PROC>(&compressedTexImage2DDetour) },
-  { "glDrawRangeElements", reinterpret_cast<void**>(&realDrawRangeElements), reinterpret_cast<PROC>(&drawRangeElementsDetour) },
-  { "glDrawRangeElementsEXT", reinterpret_cast<void**>(&realDrawRangeElements), reinterpret_cast<PROC>(&drawRangeElementsDetour) },
-  { "glActiveTexture", reinterpret_cast<void**>(&realActiveTexture), reinterpret_cast<PROC>(&activeTextureDetour) },
-  { "glActiveTextureARB", reinterpret_cast<void**>(&realActiveTexture), reinterpret_cast<PROC>(&activeTextureDetour) },
-  { "glBindBuffer", reinterpret_cast<void**>(&realBindBuffer), reinterpret_cast<PROC>(&bindBufferDetour) },
-  { "glBindBufferARB", reinterpret_cast<void**>(&realBindBuffer), reinterpret_cast<PROC>(&bindBufferDetour) },
-  { "glBufferData", reinterpret_cast<void**>(&realBufferData), reinterpret_cast<PROC>(&bufferDataDetour) },
-  { "glBufferDataARB", reinterpret_cast<void**>(&realBufferData), reinterpret_cast<PROC>(&bufferDataDetour) },
-  { "glBufferSubData", reinterpret_cast<void**>(&realBufferSubData), reinterpret_cast<PROC>(&bufferSubDataDetour) },
-  { "glBufferSubDataARB", reinterpret_cast<void**>(&realBufferSubData), reinterpret_cast<PROC>(&bufferSubDataDetour) },
-  { "glDeleteBuffers", reinterpret_cast<void**>(&realDeleteBuffers), reinterpret_cast<PROC>(&deleteBuffersDetour) },
-  { "glDeleteBuffersARB", reinterpret_cast<void**>(&realDeleteBuffers), reinterpret_cast<PROC>(&deleteBuffersDetour) },
-  { "glBindRenderbuffer", reinterpret_cast<void**>(&realBindRenderbuffer), reinterpret_cast<PROC>(&bindRenderbufferDetour) },
-  { "glBindRenderbufferEXT", reinterpret_cast<void**>(&realBindRenderbuffer), reinterpret_cast<PROC>(&bindRenderbufferDetour) },
-  { "glRenderbufferStorage", reinterpret_cast<void**>(&realRenderbufferStorage), reinterpret_cast<PROC>(&renderbufferStorageDetour) },
-  { "glRenderbufferStorageEXT", reinterpret_cast<void**>(&realRenderbufferStorage), reinterpret_cast<PROC>(&renderbufferStorageDetour) },
-  { "glDeleteRenderbuffers", reinterpret_cast<void**>(&realDeleteRenderbuffers), reinterpret_cast<PROC>(&deleteRenderbuffersDetour) },
-  { "glDeleteRenderbuffersEXT", reinterpret_cast<void**>(&realDeleteRenderbuffers), reinterpret_cast<PROC>(&deleteRenderbuffersDetour) },
+  { "glCompressedTexImage2D", compressedTexImage2DSlot, reinterpret_cast<PROC>(&compressedTexImage2DDetour) },
+  { "glCompressedTexImage2DARB", compressedTexImage2DSlot, reinterpret_cast<PROC>(&compressedTexImage2DDetour) },
+  { "glDrawRangeElements", drawRangeElementsSlot, reinterpret_cast<PROC>(&drawRangeElementsDetour) },
+  { "glDrawRangeElementsEXT", drawRangeElementsSlot, reinterpret_cast<PROC>(&drawRangeElementsDetour) },
+  { "glActiveTexture", activeTextureSlot, reinterpret_cast<PROC>(&activeTextureDetour) },
+  { "glActiveTextureARB", activeTextureSlot, reinterpret_cast<PROC>(&activeTextureDetour) },
+  { "glBindBuffer", bindBufferSlot, reinterpret_cast<PROC>(&bindBufferDetour) },
+  { "glBindBufferARB", bindBufferSlot, reinterpret_cast<PROC>(&bindBufferDetour) },
+  { "glBufferData", bufferDataSlot, reinterpret_cast<PROC>(&bufferDataDetour) },
+  { "glBufferDataARB", bufferDataSlot, reinterpret_cast<PROC>(&bufferDataDetour) },
+  { "glBufferSubData", bufferSubDataSlot, reinterpret_cast<PROC>(&bufferSubDataDetour) },
+  { "glBufferSubDataARB", bufferSubDataSlot, reinterpret_cast<PROC>(&bufferSubDataDetour) },
+  { "glDeleteBuffers", deleteBuffersSlot, reinterpret_cast<PROC>(&deleteBuffersDetour) },
+  { "glDeleteBuffersARB", deleteBuffersSlot, reinterpret_cast<PROC>(&deleteBuffersDetour) },
+  { "glBindRenderbuffer", bindRenderbufferSlot, reinterpret_cast<PROC>(&bindRenderbufferDetour) },
+  { "glBindRenderbufferEXT", bindRenderbufferSlot, reinterpret_cast<PROC>(&bindRenderbufferDetour) },
+  { "glRenderbufferStorage", renderbufferStorageSlot, reinterpret_cast<PROC>(&renderbufferStorageDetour) },
+  { "glRenderbufferStorageEXT", renderbufferStorageSlot, reinterpret_cast<PROC>(&renderbufferStorageDetour) },
+  { "glDeleteRenderbuffers", deleteRenderbuffersSlot, reinterpret_cast<PROC>(&deleteRenderbuffersDetour) },
+  { "glDeleteRenderbuffersEXT", deleteRenderbuffersSlot, reinterpret_cast<PROC>(&deleteRenderbuffersDetour) },
 };
 
 PROC WINAPI getProcAddressDetour(LPCSTR name) {
   const PROC real = originalGetProcAddress(name);
-  if (real == nullptr || name == nullptr) {
+  if (real == nullptr || name == nullptr || reinterpret_cast<uintptr_t>(name) <= 0xFFFF) {
     return real;
   }
   for (const ExtensionWrapper& wrapper : extensionWrappers) {
     if (strcmp(name, wrapper.name) == 0) {
-      if (*wrapper.real != nullptr && *wrapper.real != reinterpret_cast<void*>(real)) {
-        fatalError("wglGetProcAddress(%s) gave a second address; the report wraps one per function", name);
+      const HGLRC context = getCurrentContext();
+      AcquireSRWLockExclusive(&extensionLock);
+      ExtensionAddresses& addresses = extensionAddresses[wrapper.slot];
+      bool isKnown = false;
+      for (auto& entry : addresses.byContext) {
+        if (entry.first == context) {
+          entry.second = real;
+          isKnown = true;
+        }
       }
-      *wrapper.real = reinterpret_cast<void*>(real);
+      if (!isKnown) {
+        addresses.byContext.push_back({ context, real });
+      }
+      addresses.latest = real;
+      ReleaseSRWLockExclusive(&extensionLock);
       return wrapper.detour;
     }
   }
@@ -422,6 +467,7 @@ void hookExport(const char* exportName, Function detour, Function* original) {
 }
 
 void hookOpenGL() {
+  getCurrentContext = reinterpret_cast<GetCurrentContextFunction>(resolveLoadedExport("opengl32.dll", "wglGetCurrentContext"));
   hookExport("wglGetProcAddress", &getProcAddressDetour, &originalGetProcAddress);
   hookExport("glBindTexture", &bindTextureDetour, &originalBindTexture);
   hookExport("glTexImage2D", &texImage2DDetour, &originalTexImage2D);
