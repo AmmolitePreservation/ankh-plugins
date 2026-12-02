@@ -12,6 +12,8 @@ void countDrawCall();
 void countTextureUpload(size_t bytes);
 void countBufferUpload(size_t bytes);
 void countRenderTargetAllocation(size_t bytes);
+// A texture image, upload or surface in a format or type the report cannot size: counted, its bytes left out.
+void countUnsizedResource();
 
 // The resources alive now, as the graphics hooks track them; a change is the difference to add (negative to remove).
 void changeLiveTextures(int64_t count, int64_t bytes);

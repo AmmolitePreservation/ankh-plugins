@@ -43,7 +43,8 @@ const GLenum textureCubeMapFirstFace = 0x8515;
 const GLenum textureCubeMapLastFace = 0x851A;
 const GLenum textureRectangle = 0x84F5;
 const GLenum pixelUnpackBuffer = 0x88EC;
-const size_t textureUnitCount = 32;
+// The most texture units current drivers report (GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS).
+const size_t textureUnitCount = 192;
 const size_t levelsPerFace = 64;
 const DWORD breakdownPeriodMilliseconds = 30000;
 const double bytesPerMegabyte = 1024.0 * 1024.0;
@@ -59,10 +60,11 @@ SRWLOCK stateLock = SRWLOCK_INIT;
 std::unordered_map<GLuint, TextureRecord> textures;
 std::unordered_map<GLuint, size_t> buffers;
 std::unordered_map<GLuint, size_t> renderbuffers;
-GLuint boundTextures[textureUnitCount][4] = {};
-size_t activeUnit = 0;
-std::unordered_map<GLenum, GLuint> boundBuffers;
-GLuint boundRenderbuffer = 0;
+// Bindings belong to a context and a thread has one current context, so a thread's bindings stand for its context's.
+thread_local GLuint boundTextures[textureUnitCount][4] = {};
+thread_local size_t activeUnit = 0;
+thread_local std::unordered_map<GLenum, GLuint> boundBuffers;
+thread_local GLuint boundRenderbuffer = 0;
 ULONGLONG lastBreakdownAt = 0;
 
 SwapBuffersFunction originalSwapBuffers = nullptr;
@@ -147,25 +149,16 @@ size_t faceOf(GLenum target) {
   return target >= textureCubeMapFirstFace && target <= textureCubeMapLastFace ? target - textureCubeMapFirstFace : 0;
 }
 
-size_t uploadBytes(GLenum format, GLsizei width, GLsizei height) {
-  size_t pixel = 4;
-  if (format == GL_ALPHA || format == GL_LUMINANCE || format == GL_RED || format == GL_DEPTH_COMPONENT) {
-    pixel = 1;
-  } else if (format == GL_LUMINANCE_ALPHA) {
-    pixel = 2;
-  } else if (format == GL_RGB || format == 0x80E0) {
-    pixel = 3;
-  }
-  return pixel * static_cast<size_t>(width) * static_cast<size_t>(height);
-}
-
 void recordTextureImage(GLenum target, GLint level, GLint internalFormat, GLsizei width, GLsizei height, size_t bytes) {
   const size_t binding = bindingIndex(target);
   if (binding == SIZE_MAX || level < 0 || static_cast<size_t>(level) >= levelsPerFace) {
     return;
   }
-  StateLock lock;
+  if (bytes == 0 && width > 0 && height > 0) {
+    countUnsizedResource();
+  }
   const GLuint name = boundTextures[activeUnit][binding];
+  StateLock lock;
   auto found = textures.find(name);
   if (found == textures.end()) {
     found = textures.emplace(name, TextureRecord()).first;
@@ -208,8 +201,10 @@ void writeBreakdown() {
   std::map<GLint, std::pair<size_t, size_t>> byFormat;
   std::map<GLsizei, std::pair<size_t, size_t>> bySide;
   size_t mipmapped = 0;
+  size_t textureCount = 0;
   {
     StateLock lock;
+    textureCount = textures.size();
     for (const auto& texture : textures) {
       const TextureRecord& record = texture.second;
       const size_t bytes = recordBytes(record);
@@ -234,7 +229,15 @@ void writeBreakdown() {
     writeLogLine("INFO", "liveTexturesBySize longestSideUpTo=%ld textures=%zu MB=%.1f", static_cast<long>(side.first),
       side.second.first, side.second.second / bytesPerMegabyte);
   }
-  writeLogLine("INFO", "liveTexturesWithLevels textures=%zu withMoreThanOneImage=%zu", textures.size(), mipmapped);
+  writeLogLine("INFO", "liveTexturesWithLevels textures=%zu withMoreThanOneImage=%zu", textureCount, mipmapped);
+}
+
+void countUpload(GLenum format, GLenum type, GLsizei width, GLsizei height) {
+  const size_t bytes = openGLUploadBytes(format, type, width, height);
+  if (bytes == 0) {
+    countUnsizedResource();
+  }
+  countTextureUpload(bytes);
 }
 
 BOOL WINAPI swapBuffersDetour(HDC deviceContext) {
@@ -250,7 +253,6 @@ BOOL WINAPI swapBuffersDetour(HDC deviceContext) {
 void APIENTRY bindTextureDetour(GLenum target, GLuint name) {
   const size_t binding = bindingIndex(target);
   if (binding != SIZE_MAX) {
-    StateLock lock;
     boundTextures[activeUnit][binding] = name;
   }
   originalBindTexture(target, name);
@@ -262,14 +264,14 @@ void APIENTRY texImage2DDetour(GLenum target, GLint level, GLint internalFormat,
   const size_t bytes = openGLImageBytes(internalFormat, width, height);
   recordTextureImage(target, level, internalFormat, width, height, bytes);
   if (pixels != nullptr) {
-    countTextureUpload(uploadBytes(format, width, height));
+    countUpload(format, type, width, height);
   }
 }
 
 void APIENTRY texSubImage2DDetour(GLenum target, GLint level, GLint x, GLint y, GLsizei width, GLsizei height, GLenum format,
     GLenum type, const void* pixels) {
   originalTexSubImage2D(target, level, x, y, width, height, format, type, pixels);
-  countTextureUpload(uploadBytes(format, width, height));
+  countUpload(format, type, width, height);
 }
 
 void APIENTRY compressedTexImage2DDetour(GLenum target, GLint level, GLenum internalFormat, GLsizei width, GLsizei height,
@@ -330,26 +332,20 @@ void APIENTRY activeTextureDetour(GLenum texture) {
   if (unit >= textureUnitCount) {
     fatalError("glActiveTexture with texture unit %zu; the report tracks %zu", unit, textureUnitCount);
   }
-  {
-    StateLock lock;
-    activeUnit = unit;
-  }
+  activeUnit = unit;
   realFunction<ActiveTextureFunction>(activeTextureSlot)(texture);
 }
 
 void APIENTRY bindBufferDetour(GLenum target, GLuint name) {
-  {
-    StateLock lock;
-    boundBuffers[target] = name;
-  }
+  boundBuffers[target] = name;
   realFunction<BindNameFunction>(bindBufferSlot)(target, name);
 }
 
 void APIENTRY bufferDataDetour(GLenum target, ptrdiff_t size, const void* data, GLenum usage) {
   realFunction<BufferDataFunction>(bufferDataSlot)(target, size, data, usage);
+  const GLuint name = boundBuffers[target];
   {
     StateLock lock;
-    const GLuint name = boundBuffers[target];
     const auto found = buffers.find(name);
     if (found == buffers.end()) {
       buffers.emplace(name, static_cast<size_t>(size));
@@ -375,21 +371,22 @@ void APIENTRY deleteBuffersDetour(GLsizei count, const GLuint* names) {
 }
 
 void APIENTRY bindRenderbufferDetour(GLenum target, GLuint name) {
-  {
-    StateLock lock;
-    boundRenderbuffer = name;
-  }
+  boundRenderbuffer = name;
   realFunction<BindNameFunction>(bindRenderbufferSlot)(target, name);
 }
 
 void APIENTRY renderbufferStorageDetour(GLenum target, GLenum internalFormat, GLsizei width, GLsizei height) {
   realFunction<RenderbufferStorageFunction>(renderbufferStorageSlot)(target, internalFormat, width, height);
   const size_t bytes = openGLImageBytes(static_cast<int>(internalFormat), width, height);
+  if (bytes == 0) {
+    countUnsizedResource();
+  }
+  const GLuint name = boundRenderbuffer;
   {
     StateLock lock;
-    const auto found = renderbuffers.find(boundRenderbuffer);
+    const auto found = renderbuffers.find(name);
     if (found == renderbuffers.end()) {
-      renderbuffers.emplace(boundRenderbuffer, bytes);
+      renderbuffers.emplace(name, bytes);
       changeLiveRenderTargets(1, static_cast<int64_t>(bytes));
     } else {
       changeLiveRenderTargets(0, static_cast<int64_t>(bytes) - static_cast<int64_t>(found->second));
@@ -494,9 +491,53 @@ size_t openGLPixelBytes(int internalFormat) {
       return 8;
     case 0x8814: case 0x8815:
       return 16;
-    default:
+    case 3: case 4: case GL_RGB: case GL_RGBA: case GL_RGB8: case GL_RGBA8: case GL_DEPTH_COMPONENT: case 0x81A6: case 0x81A7:
+    case 0x88F0: case 0x8C40: case 0x8C41: case 0x8C42: case 0x8C43:
       return 4;
+    default:
+      return 0;
   }
+}
+
+size_t openGLUploadBytes(unsigned format, unsigned type, int width, int height) {
+  size_t components = 0;
+  switch (format) {
+    case GL_ALPHA: case GL_LUMINANCE: case GL_RED: case GL_GREEN: case GL_BLUE: case GL_DEPTH_COMPONENT: case GL_STENCIL_INDEX:
+      components = 1;
+      break;
+    case GL_LUMINANCE_ALPHA: case 0x8227:
+      components = 2;
+      break;
+    case GL_RGB: case 0x80E0:
+      components = 3;
+      break;
+    case GL_RGBA: case 0x80E1:
+      components = 4;
+      break;
+    default:
+      return 0;
+  }
+  size_t pixel = 0;
+  switch (type) {
+    case GL_UNSIGNED_BYTE: case GL_BYTE:
+      pixel = components;
+      break;
+    case GL_UNSIGNED_SHORT: case GL_SHORT: case 0x140B:
+      pixel = components * 2;
+      break;
+    case GL_UNSIGNED_INT: case GL_INT: case GL_FLOAT:
+      pixel = components * 4;
+      break;
+    case 0x8363: case 0x8033: case 0x8034: case 0x8364: case 0x8365: case 0x8366:
+      pixel = 2;
+      break;
+    case 0x8035: case 0x8367: case 0x8368: case 0x8C3B:
+      pixel = 4;
+      break;
+    default:
+      return 0;
+  }
+  return pixel * static_cast<size_t>(width) * static_cast<size_t>(height);
 }
 
 size_t openGLImageBytes(int internalFormat, int width, int height) {
@@ -512,9 +553,14 @@ size_t openGLImageBytes(int internalFormat, int width, int height) {
 }
 
 void installOpenGLReport() {
+  // The game's own import first: another plugin may replace the gdi32 export without calling on, and an import hook sits
+  // before it. A game that calls SwapBuffers from a library of its own gets the export.
   if (installImportHook(GetModuleHandleA(nullptr), "gdi32.dll", "SwapBuffers", reinterpret_cast<void*>(&swapBuffersDetour),
       reinterpret_cast<void**>(&originalSwapBuffers))) {
-    writeLogLine("INFO", "swapBuffersHooked");
+    writeLogLine("INFO", "swapBuffersHooked at=import");
+  } else {
+    installExportHook("gdi32.dll", "SwapBuffers", reinterpret_cast<void*>(&swapBuffersDetour), reinterpret_cast<void**>(&originalSwapBuffers));
+    writeLogLine("INFO", "swapBuffersHooked at=export");
   }
   whenModuleLoads("opengl32.dll", &hookOpenGL);
 }

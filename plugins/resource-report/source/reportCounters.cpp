@@ -22,6 +22,7 @@ std::atomic<uint64_t> textureUploadBytes(0);
 std::atomic<uint64_t> bufferUploads(0);
 std::atomic<uint64_t> bufferUploadBytes(0);
 std::atomic<uint64_t> renderTargetBytesAllocated(0);
+std::atomic<uint64_t> unsizedResources(0);
 std::atomic<int64_t> liveTextureCount(0);
 std::atomic<int64_t> liveTextureBytes(0);
 std::atomic<int64_t> liveBufferCount(0);
@@ -62,14 +63,15 @@ DWORD WINAPI samplerThread(void*) {
       "second frames=%llu frameMsAverage=%.2f frameMsLongest=%.2f drawCallsPerFrame=%.1f textureUploads=%llu "
       "textureUploadMB=%.2f bufferUploads=%llu bufferUploadMB=%.2f renderTargetMBAllocated=%.2f liveTextures=%lld "
       "liveTextureMB=%.1f liveBuffers=%lld liveBufferMB=%.1f liveRenderTargets=%lld liveRenderTargetMB=%.1f "
-      "privateMB=%.1f workingSetMB=%.1f pageFaults=%lu processorMs=%llu",
+      "privateMB=%.1f workingSetMB=%.1f pageFaults=%lu processorMs=%llu unsizedResources=%llu",
       frameCount, frameCount == 0 ? 0.0 : frameTotal / 1000.0 / frameCount, frameLongest / 1000.0,
       frameCount == 0 ? 0.0 : static_cast<double>(drawCount) / frameCount, textureUploads.exchange(0),
       textureUploadBytes.exchange(0) / bytesPerMegabyte, bufferUploads.exchange(0), bufferUploadBytes.exchange(0) / bytesPerMegabyte,
       renderTargetBytesAllocated.exchange(0) / bytesPerMegabyte, liveTextureCount.load(), liveTextureBytes.load() / bytesPerMegabyte,
       liveBufferCount.load(), liveBufferBytes.load() / bytesPerMegabyte, liveRenderTargetCount.load(),
       liveRenderTargetBytes.load() / bytesPerMegabyte, memory.PrivateUsage / bytesPerMegabyte,
-      memory.WorkingSetSize / bytesPerMegabyte, memory.PageFaultCount, (processorNow - lastProcessorMicroseconds) / 1000);
+      memory.WorkingSetSize / bytesPerMegabyte, memory.PageFaultCount, (processorNow - lastProcessorMicroseconds) / 1000,
+      unsizedResources.exchange(0));
     lastProcessorMicroseconds = processorNow;
   }
 }
@@ -106,6 +108,10 @@ void countBufferUpload(size_t bytes) {
 
 void countRenderTargetAllocation(size_t bytes) {
   renderTargetBytesAllocated += bytes;
+}
+
+void countUnsizedResource() {
+  unsizedResources++;
 }
 
 void changeLiveTextures(int64_t count, int64_t bytes) {

@@ -54,6 +54,10 @@ DrawIndexedPrimitiveUPFunction originalDrawIndexedPrimitiveUP = nullptr;
 thread_local unsigned presentDepth = 0;
 
 size_t chainBytes(D3DFORMAT format, UINT width, UINT height, UINT levels) {
+  if (direct3D9SurfaceBytes(format, 4, 4) == 0) {
+    countUnsizedResource();
+    return 0;
+  }
   size_t total = 0;
   for (UINT level = 0; (levels == 0 || level < levels) && width > 0 && height > 0; level++) {
     total += direct3D9SurfaceBytes(format, width, height);
@@ -64,6 +68,14 @@ size_t chainBytes(D3DFORMAT format, UINT width, UINT height, UINT levels) {
     height = height > 1 ? height / 2 : 1;
   }
   return total;
+}
+
+void countSurface(D3DFORMAT format, UINT width, UINT height) {
+  const size_t bytes = direct3D9SurfaceBytes(format, width, height);
+  if (bytes == 0) {
+    countUnsizedResource();
+  }
+  countRenderTargetAllocation(bytes);
 }
 
 void countTextureCreation(size_t bytes, DWORD usage) {
@@ -136,7 +148,7 @@ HRESULT STDMETHODCALLTYPE createRenderTargetDetour(IDirect3DDevice9* device, UIN
     D3DMULTISAMPLE_TYPE multisample, DWORD quality, BOOL lockable, IDirect3DSurface9** surface, HANDLE* shared) {
   const HRESULT result = originalCreateRenderTarget(device, width, height, format, multisample, quality, lockable, surface, shared);
   if (SUCCEEDED(result)) {
-    countRenderTargetAllocation(direct3D9SurfaceBytes(format, width, height));
+    countSurface(format, width, height);
   }
   return result;
 }
@@ -146,7 +158,7 @@ HRESULT STDMETHODCALLTYPE createDepthStencilSurfaceDetour(IDirect3DDevice9* devi
   const HRESULT result = originalCreateDepthStencilSurface(device, width, height, format, multisample, quality, discard, surface,
     shared);
   if (SUCCEEDED(result)) {
-    countRenderTargetAllocation(direct3D9SurfaceBytes(format, width, height));
+    countSurface(format, width, height);
   }
   return result;
 }
@@ -226,8 +238,12 @@ size_t direct3D9SurfaceBytes(unsigned long format, unsigned width, unsigned heig
       return pixels * 8;
     case D3DFMT_A32B32G32R32F:
       return pixels * 16;
-    default:
+    case D3DFMT_A8R8G8B8: case D3DFMT_X8R8G8B8: case D3DFMT_A8B8G8R8: case D3DFMT_X8B8G8R8: case D3DFMT_A2R10G10B10:
+    case D3DFMT_A2B10G10R10: case D3DFMT_D24S8: case D3DFMT_D24X8: case D3DFMT_D32: case D3DFMT_R32F: case D3DFMT_G16R16:
+    case D3DFMT_INDEX32: case D3DFMT_R8G8B8:
       return pixels * 4;
+    default:
+      return 0;
   }
 }
 

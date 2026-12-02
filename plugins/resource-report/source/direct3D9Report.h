@@ -7,6 +7,6 @@
 // creations and it counts nothing live. initializeHookRegistry comes first.
 void installDirect3D9Report();
 
-// Bytes one level-0 surface of a Direct3D 9 format and size takes, compressed (DXT) formats included; 4 a pixel for a
-// format it does not know.
+// Bytes one level-0 surface of a Direct3D 9 format and size takes, compressed (DXT) formats included; 0 for a format it
+// does not know.
 size_t direct3D9SurfaceBytes(unsigned long format, unsigned width, unsigned height);
