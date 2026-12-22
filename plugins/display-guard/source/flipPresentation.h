@@ -17,6 +17,10 @@ D3DPRESENT_PARAMETERS flipChainParameters(const D3DPRESENT_PARAMETERS& canvas, S
 // new device has (a 9Ex device keeps its state over a reset).
 void attachCanvas(IDirect3DDevice9* device, const D3DPRESENT_PARAMETERS& canvas);
 
+// Before the game makes another device: a window takes one flip chain, and a device the game has let go of can live on for a
+// reference it forgot. That one gives the window up and keeps an own small one, which resetDevice (Direct3D's own Reset) does.
+void retireDevice(HRESULT (STDMETHODCALLTYPE* resetDevice)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*));
+
 // The game's device is gone from the hooks' view until attachCanvas; called before a reset.
 void detachCanvas(IDirect3DDevice9* device);
 

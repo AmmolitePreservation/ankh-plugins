@@ -292,9 +292,9 @@ static HRESULT STDMETHODCALLTYPE createAdditionalSwapChainDetour(IDirect3DDevice
 }
 
 static void hookDevice(IDirect3DDevice9* device) {
-  hookMethod("IDirect3DDevice9::CreateAdditionalSwapChain", device, deviceCreateAdditionalSwapChainSlot,
+  hookOwnDeviceMethod("IDirect3DDevice9::CreateAdditionalSwapChain", device, deviceCreateAdditionalSwapChainSlot,
     &createAdditionalSwapChainDetour, &originalCreateAdditionalSwapChain);
-  hookMethod("IDirect3DDevice9::Reset", device, deviceResetSlot, &resetDetour, &originalReset);
+  hookOwnDeviceMethod("IDirect3DDevice9::Reset", device, deviceResetSlot, &resetDetour, &originalReset);
   hookPresents(device, &presentDetour, &originalPresent, &swapChainPresentDetour, &originalSwapChainPresent);
 }
 
@@ -305,6 +305,9 @@ static HRESULT STDMETHODCALLTYPE createDeviceDetour(IDirect3D9* direct3D, UINT a
   }
   const D3DPRESENT_PARAMETERS requested = *parameters;
   AppliedParameters applied = appliedParameters(requested);
+  if (presentation == Presentation::flip) {
+    retireDevice(originalReset);
+  }
   const HRESULT result = originalCreateDevice(direct3D, adapter, deviceType, focus, behaviorFlags, &applied.toDevice, device);
   logParameters("deviceCreated", requested, applied.toDevice, result);
   if (FAILED(result)) {
@@ -330,21 +333,10 @@ static IDirect3DDevice9Ex* createSampleDevice(IDirect3D9Ex* direct3D, HWND windo
   IDirect3DDevice9Ex* device = nullptr;
   // Without FPU_PRESERVE Direct3D would leave the game's thread computing in single precision.
   const DWORD always = D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_NOWINDOWCHANGES | D3DCREATE_FPU_PRESERVE;
-  HRESULT result = direct3D->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window, always | behavior, &parameters, nullptr, &device);
+  const HRESULT result = direct3D->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window, always | behavior, &parameters, nullptr, &device);
   if (FAILED(result)) {
     fatalError("Flip presentation: no Direct3D 9Ex device (0x%08lX)", static_cast<unsigned long>(result));
   }
-  // Windows' compatibility layer puts wrappers over some methods of a new device (Reset, Release), and Direct3D puts its own
-  // back over them once a state block is recorded. The hooks belong on Direct3D's own, which are called either way.
-  IDirect3DStateBlock9* recorded = nullptr;
-  result = device->BeginStateBlock();
-  if (SUCCEEDED(result)) {
-    result = device->EndStateBlock(&recorded);
-  }
-  if (FAILED(result)) {
-    fatalError("Flip presentation: no state block (0x%08lX)", static_cast<unsigned long>(result));
-  }
-  recorded->Release();
   return device;
 }
 

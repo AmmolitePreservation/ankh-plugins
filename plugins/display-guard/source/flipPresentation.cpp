@@ -1,5 +1,6 @@
 #include "flipPresentation.h"
 
+#include "direct3D9.h"
 #include "fatalError.h"
 #include "methodTable.h"
 #include "sessionLog.h"
@@ -126,7 +127,7 @@ SIZE sizeOf(const RECT& rectangle) {
 void installFlipPresentation(IDirect3DDevice9* device) {
   IDirect3DSwapChain9* chain = nullptr;
   requireResult(device->GetSwapChain(0, &chain), "GetSwapChain");
-  hookMethod("IDirect3DDevice9::Release", device, deviceReleaseSlot, &releaseDetour, &originalRelease);
+  hookOwnDeviceMethod("IDirect3DDevice9::Release", device, deviceReleaseSlot, &releaseDetour, &originalRelease);
   hookMethod("IDirect3DDevice9::GetBackBuffer", device, deviceGetBackBufferSlot, &getBackBufferDetour, &originalGetBackBuffer);
   hookMethod("IDirect3DSwapChain9::GetBackBuffer", chain, swapChainGetBackBufferSlot, &getChainBufferDetour, &originalGetChainBuffer);
   hookMethod("IDirect3DSwapChain9::GetPresentParameters", chain, swapChainGetPresentParametersSlot, &getPresentParametersDetour,
@@ -175,6 +176,27 @@ void attachCanvas(IDirect3DDevice9* device, const D3DPRESENT_PARAMETERS& paramet
   writeLogLine("INFO", "canvasAttached width=%u height=%u format=%d multiSample=%d quality=%lu depthFormat=%d lockable=%d",
     parameters.BackBufferWidth, parameters.BackBufferHeight, parameters.BackBufferFormat, parameters.MultiSampleType,
     parameters.MultiSampleQuality, parameters.EnableAutoDepthStencil ? parameters.AutoDepthStencilFormat : 0, isLockable);
+}
+
+void retireDevice(HRESULT (STDMETHODCALLTYPE* resetDevice)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*)) {
+  if (canvas.device == nullptr) {
+    return;
+  }
+  Canvas ending = canvas;
+  canvas = Canvas();
+  writeLogLine("INFO", "flipDeviceRetired references=%lu", referencesOf(ending.device) - ending.surfaceReferences - ending.stateReferences);
+  const HWND window = CreateWindowExA(WS_EX_NOACTIVATE, "STATIC", "", WS_POPUP, 0, 0, 8, 8, nullptr, nullptr, nullptr, nullptr);
+  if (window == nullptr) {
+    fatalError("Flip presentation: no window for the device the game left (error %lu)", GetLastError());
+  }
+  D3DPRESENT_PARAMETERS parameters = {};
+  parameters.Windowed = TRUE;
+  parameters.SwapEffect = D3DSWAPEFFECT_DISCARD;
+  parameters.hDeviceWindow = window;
+  requireResult(resetDevice(ending.device, &parameters), "Reset of the device the game left");
+  letGo(ending.surface);
+  letGo(ending.depth);
+  letGo(ending.newDeviceState);
 }
 
 void detachCanvas(IDirect3DDevice9* device) {

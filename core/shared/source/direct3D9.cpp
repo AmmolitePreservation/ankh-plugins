@@ -5,6 +5,8 @@
 #include "methodTable.h"
 #include "moduleWatch.h"
 
+#include <cstring>
+
 typedef IDirect3D9* (WINAPI* Direct3DCreate9Function)(UINT sdkVersion);
 typedef HRESULT (WINAPI* Direct3DCreate9ExFunction)(UINT sdkVersion, IDirect3D9Ex** direct3D);
 
@@ -52,6 +54,29 @@ void whenDirect3D9IsCreated(void (*callback)(IDirect3D9* direct3D), bool isExten
   createdCallback = callback;
   isExtendedWanted = isExtended;
   whenModuleLoads("d3d9.dll", &hookDirect3DCreate9);
+}
+
+void* ownDeviceMethod(IDirect3DDevice9* device, size_t slot) {
+  const size_t methodCount = 119;
+  void** const table = *reinterpret_cast<void***>(device);
+  void* wrapped[methodCount];
+  memcpy(wrapped, table, sizeof(wrapped));
+  IDirect3DStateBlock9* recorded = nullptr;
+  HRESULT result = device->BeginStateBlock();
+  if (SUCCEEDED(result)) {
+    result = device->EndStateBlock(&recorded);
+  }
+  if (FAILED(result)) {
+    fatalError("Recording a state block failed (0x%08lX)", static_cast<unsigned long>(result));
+  }
+  recorded->Release();
+  void* const own = table[slot];
+  for (size_t index = 0; index < methodCount; index++) {
+    if (table[index] != wrapped[index]) {
+      table[index] = wrapped[index];
+    }
+  }
+  return own;
 }
 
 void hookPresents(IDirect3DDevice9* device, PresentFunction presentDetour, PresentFunction* originalPresent,
