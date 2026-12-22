@@ -1,5 +1,6 @@
 #include "coordination.h"
 #include "fatalError.h"
+#include "hookRegistry.h"
 #include "pluginHost.h"
 #include "sessionLog.h"
 
@@ -29,6 +30,7 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
   writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", coordinationVersion, ankhPluginsBuildCommit,
     GetCurrentThreadId());
 
+  initializeHookRegistry();
   installCoordination(host);
   writeLogLine("INFO", "loadComplete");
   return 0;
