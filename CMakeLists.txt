@@ -70,6 +70,15 @@ function(applyCompileSettings targetName)
   target_compile_options(${targetName} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /WX /EHs-c- /GR- /Gy /utf-8 /O2 /Brepro>)
 endfunction()
 
+# For a target of code that throws, such as a library's own: exceptions stay inside it and never cross into the game.
+function(allowExceptions targetName)
+  get_target_property(options ${targetName} COMPILE_OPTIONS)
+  string(REPLACE "/EHs-c-" "/EHsc" options "${options}")
+  get_target_property(definitions ${targetName} COMPILE_DEFINITIONS)
+  list(REMOVE_ITEM definitions "_HAS_EXCEPTIONS=0")
+  set_target_properties(${targetName} PROPERTIES COMPILE_OPTIONS "${options}" COMPILE_DEFINITIONS "${definitions}")
+endfunction()
+
 function(applyLinkSettings targetName)
   # /Brepro leaves no timestamps, so the same source builds the same bytes and a release only moves when its code does.
   target_link_options(${targetName} PRIVATE /OPT:REF /OPT:ICF /Brepro)

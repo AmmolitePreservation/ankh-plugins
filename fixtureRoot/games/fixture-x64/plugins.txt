@@ -6,4 +6,5 @@ display-guard.dll
 frame-control.dll
 database-dao.dll
 memory-trim.dll
+coordination.dll
 module-probe.dll
