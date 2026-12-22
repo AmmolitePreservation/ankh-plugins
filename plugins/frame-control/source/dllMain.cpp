@@ -1,5 +1,6 @@
 #include "configuration.h"
 #include "fatalError.h"
+#include "framePacer.h"
 #include "framePacing.h"
 #include "hookRegistry.h"
 #include "sessionLog.h"
@@ -42,6 +43,16 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
   installFramePacing(configuration);
   writeLogLine("INFO", "loadComplete");
   return 0;
+}
+
+// For the game's other plugins, on the thread that presents: one of the two rates for as long as the game runs, past what
+// frame-control.cfg says. FALSE when both are 0 there, which leaves the game's presents alone, or when the rate is too high.
+__declspec(dllexport) BOOL limitFrames(BOOL isForeground, DWORD framesPerSecond) {
+  if (!isFramePacingOn() || framesPerSecond > framesPerSecondLimit) {
+    return FALSE;
+  }
+  changeFrameRate(isForeground != FALSE, framesPerSecond);
+  return TRUE;
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {

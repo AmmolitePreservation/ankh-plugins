@@ -36,6 +36,10 @@ void startFramePacer(unsigned long foregroundFramesPerSecond, unsigned long back
   }
 }
 
+void changeFrameRate(bool isForeground, unsigned long framesPerSecond) {
+  (isForeground ? foregroundRate : backgroundRate) = framesPerSecond;
+}
+
 // A frame is due one interval after the one before it. The interval starts over when the rate changes, so a
 // game coming back to the foreground is not held to its background rate for one more frame.
 void paceFrame() {

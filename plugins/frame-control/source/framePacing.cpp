@@ -20,6 +20,7 @@ typedef BOOL (WINAPI* SwapBuffersFunction)(HDC);
 static SwapBuffersFunction originalSwapBuffers = nullptr;
 
 static thread_local unsigned presentDepth = 0;
+static bool isPacing = false;
 
 static void paceGameFrame() {
   if (!isGameLoading()) {
@@ -87,11 +88,16 @@ static void onDirect3D8Created(void* direct3D) {
   hookMethod("IDirect3D8::CreateDevice", direct3D, direct3D8CreateDeviceSlot, &createDevice8Detour, &originalCreateDevice8);
 }
 
+bool isFramePacingOn() {
+  return isPacing;
+}
+
 void installFramePacing(const Configuration& configuration) {
   if (configuration.foregroundFramesPerSecond == 0 && configuration.backgroundFramesPerSecond == 0) {
     writeLogLine("INFO", "framePacingOff");
     return;
   }
+  isPacing = true;
   replaceGameFrameSleep();
   startFramePacer(configuration.foregroundFramesPerSecond, configuration.backgroundFramesPerSecond);
   whenDirect3D9IsCreated(&onDirect3DCreated);
