@@ -2,7 +2,10 @@
 
 #include "direct3D9.h"
 #include "fatalError.h"
+#include "flipPresentation.h"
 #include "gameWindow.h"
+#include "hookRegistry.h"
+#include "managedResources.h"
 #include "methodTable.h"
 #include "presentationPolicy.h"
 #include "sessionLog.h"
@@ -21,6 +24,7 @@ static SwapChainPresentFunction originalSwapChainPresent = nullptr;
 
 static std::string monitor;
 static RenderResolution renderResolution = RenderResolution::native;
+static Presentation presentation = Presentation::copy;
 static HWND focusWindow = nullptr;
 static RECT presentedPicture = {};
 static UINT presentedWidth = 0;
@@ -51,6 +55,34 @@ static D3DPRESENT_PARAMETERS windowedParameters(const D3DPRESENT_PARAMETERS& req
   if (renderResolution == RenderResolution::native || applied.BackBufferHeight == 0) {
     applied.BackBufferHeight = static_cast<UINT>(native.cy);
   }
+  return applied;
+}
+
+static SIZE monitorSize() {
+  const RECT target = monitorRectangle(monitor);
+  return { target.right - target.left, target.bottom - target.top };
+}
+
+// What the game is told it got.
+struct AppliedParameters {
+  D3DPRESENT_PARAMETERS toGame;
+  D3DPRESENT_PARAMETERS toDevice;
+};
+
+// With flip the game keeps what it asked for apart from the size and the window; its canvas has it all.
+static AppliedParameters appliedParameters(const D3DPRESENT_PARAMETERS& requested) {
+  AppliedParameters applied = {};
+  applied.toGame = windowedParameters(requested);
+  if (presentation == Presentation::copy) {
+    applied.toDevice = applied.toGame;
+    return applied;
+  }
+  applied.toGame.BackBufferFormat = requested.BackBufferFormat == D3DFMT_UNKNOWN ? D3DFMT_X8R8G8B8 : requested.BackBufferFormat;
+  applied.toGame.BackBufferCount = requested.BackBufferCount == 0 ? 1 : requested.BackBufferCount;
+  applied.toGame.SwapEffect = requested.SwapEffect;
+  applied.toGame.MultiSampleType = requested.MultiSampleType;
+  applied.toGame.MultiSampleQuality = requested.MultiSampleQuality;
+  applied.toDevice = flipChainParameters(applied.toGame, monitorSize());
   return applied;
 }
 
@@ -87,6 +119,59 @@ static void followNativeBackBufferSize(HWND window, UINT width, UINT height, con
   requestedSize = wanted;
   writeLogLine("INFO", "backBufferResizeRequested fromWidth=%u fromHeight=%u width=%ld height=%ld", width, height, wanted.cx,
     wanted.cy);
+}
+
+// Once a minute: what the managed resources cost.
+static void logManagedTotals() {
+  static ULONGLONG loggedAt = 0;
+  const ULONGLONG millisecondsBetween = 60000;
+  const ULONGLONG now = GetTickCount64();
+  if (now - loggedAt < millisecondsBetween) {
+    return;
+  }
+  loggedAt = now;
+  const ManagedTotals totals = managedTotals();
+  writeLogLine("INFO", "managedResources textures=%zu buffers=%zu textureUpdates=%llu bufferUpdates=%llu bufferUpdateBytes=%llu bufferWaits=%llu",
+    totals.textures, totals.buffers, totals.textureUpdates, totals.bufferUpdates, totals.bufferUpdateBytes, totals.bufferWaits);
+}
+
+// The monitor has another mode than when the chain was made: the chain is made anew behind the game's back.
+static void resizeChain(IDirect3DDevice9* device, SIZE window) {
+  IDirect3DSwapChain9* chain = nullptr;
+  D3DPRESENT_PARAMETERS canvas = {};
+  if (FAILED(device->GetSwapChain(0, &chain)) || FAILED(chain->GetPresentParameters(&canvas))) {
+    fatalError("Flip presentation: the device tells nothing of its chain");
+  }
+  chain->Release();
+  D3DPRESENT_PARAMETERS resized = flipChainParameters(canvas, window);
+  const DrawingTargets drawing = takeDrawingTargets(device);
+  const HRESULT result = originalReset(device, &resized);
+  if (FAILED(result)) {
+    fatalError("Flip presentation: the chain cannot be made %ldx%ld (0x%08lX)", window.cx, window.cy, static_cast<unsigned long>(result));
+  }
+  putBackDrawingTargets(device, drawing);
+  writeLogLine("INFO", "chainResized width=%ld height=%ld", window.cx, window.cy);
+}
+
+// Of a minimized window's frames nothing is seen, and Direct3D says so with a success of its own the game does not know.
+static HRESULT flip(IDirect3DDevice9* device, const RECT* source, const RECT* picture, HWND overrideWindow) {
+  HWND window = nullptr;
+  UINT width = 0;
+  UINT height = 0;
+  if (!gameBackBuffer(&window, &width, &height) || (overrideWindow != nullptr && overrideWindow != window)) {
+    fatalError("Flip presentation: the game presents into another window than its own");
+  }
+  logManagedTotals();
+  RECT client = {};
+  if (!IsIconic(window) && GetClientRect(window, &client) && !IsRectEmpty(&client)) {
+    const SIZE size = { client.right, client.bottom };
+    if (!copyCanvas(device, source, picture, size)) {
+      resizeChain(device, size);
+      copyCanvas(device, source, picture, size);
+    }
+  }
+  const HRESULT result = originalPresent(device, nullptr, nullptr, nullptr, nullptr);
+  return SUCCEEDED(result) ? D3D_OK : result;
 }
 
 // The game's own destination is its idea of its window; the window is the monitor now, so every frame
@@ -129,8 +214,8 @@ static HRESULT STDMETHODCALLTYPE presentDetour(IDirect3DDevice9* device, const R
   RECT picture = {};
   const RECT* const letterboxed = letterboxedDestination(overrideWindow, &picture);
   presentDepth++;
-  const HRESULT result = originalPresent(device, source, letterboxed != nullptr ? letterboxed : destination, overrideWindow,
-    dirtyRegion);
+  const HRESULT result = presentation == Presentation::flip ? flip(device, source, letterboxed, overrideWindow)
+    : originalPresent(device, source, letterboxed != nullptr ? letterboxed : destination, overrideWindow, dirtyRegion);
   presentDepth--;
   return result;
 }
@@ -144,10 +229,28 @@ static HRESULT STDMETHODCALLTYPE swapChainPresentDetour(IDirect3DSwapChain9* swa
   RECT picture = {};
   const RECT* const letterboxed = letterboxedDestination(overrideWindow, &picture);
   presentDepth++;
-  const HRESULT result = originalSwapChainPresent(swapChain, source, letterboxed != nullptr ? letterboxed : destination,
-    overrideWindow, dirtyRegion, flags);
+  HRESULT result = D3D_OK;
+  if (presentation == Presentation::flip) {
+    IDirect3DDevice9* device = nullptr;
+    result = swapChain->GetDevice(&device);
+    if (SUCCEEDED(result)) {
+      result = flip(device, source, letterboxed, overrideWindow);
+      device->Release();
+    }
+  } else {
+    result = originalSwapChainPresent(swapChain, source, letterboxed != nullptr ? letterboxed : destination, overrideWindow,
+      dirtyRegion, flags);
+  }
   presentDepth--;
   return result;
+}
+
+// What the device was made with goes back to the game; with copy Direct3D has filled in what the game left open.
+static void acceptParameters(IDirect3DDevice9* device, const AppliedParameters& applied, D3DPRESENT_PARAMETERS* parameters) {
+  *parameters = presentation == Presentation::flip ? applied.toGame : applied.toDevice;
+  if (presentation == Presentation::flip) {
+    attachCanvas(device, *parameters);
+  }
 }
 
 static HRESULT STDMETHODCALLTYPE resetDetour(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* parameters) {
@@ -155,12 +258,15 @@ static HRESULT STDMETHODCALLTYPE resetDetour(IDirect3DDevice9* device, D3DPRESEN
     return originalReset(device, parameters);
   }
   const D3DPRESENT_PARAMETERS requested = *parameters;
-  D3DPRESENT_PARAMETERS applied = windowedParameters(requested);
-  const HRESULT result = originalReset(device, &applied);
-  logParameters("deviceReset", requested, applied, result);
+  AppliedParameters applied = appliedParameters(requested);
+  if (presentation == Presentation::flip) {
+    detachCanvas(device);
+  }
+  const HRESULT result = originalReset(device, &applied.toDevice);
+  logParameters("deviceReset", requested, applied.toDevice, result);
   if (SUCCEEDED(result)) {
-    *parameters = applied;
-    setGameBackBuffer(presentWindow(applied), applied.BackBufferWidth, applied.BackBufferHeight);
+    acceptParameters(device, applied, parameters);
+    setGameBackBuffer(presentWindow(*parameters), parameters->BackBufferWidth, parameters->BackBufferHeight);
   }
   return result;
 }
@@ -169,6 +275,10 @@ static HRESULT STDMETHODCALLTYPE createAdditionalSwapChainDetour(IDirect3DDevice
     IDirect3DSwapChain9** swapChain) {
   if (parameters == nullptr || swapChain == nullptr) {
     return originalCreateAdditionalSwapChain(device, parameters, swapChain);
+  }
+  if (presentation == Presentation::flip) {
+    fatalError("The game shows its frames through a swap chain of its own, which presentation=flip does not do. Set presentation=copy in "
+      "display-guard.cfg.");
   }
   const D3DPRESENT_PARAMETERS requested = *parameters;
   D3DPRESENT_PARAMETERS applied = windowedParameters(requested);
@@ -194,26 +304,85 @@ static HRESULT STDMETHODCALLTYPE createDeviceDetour(IDirect3D9* direct3D, UINT a
     return originalCreateDevice(direct3D, adapter, deviceType, focus, behaviorFlags, parameters, device);
   }
   const D3DPRESENT_PARAMETERS requested = *parameters;
-  D3DPRESENT_PARAMETERS applied = windowedParameters(requested);
-  const HRESULT result = originalCreateDevice(direct3D, adapter, deviceType, focus, behaviorFlags, &applied, device);
-  logParameters("deviceCreated", requested, applied, result);
+  AppliedParameters applied = appliedParameters(requested);
+  const HRESULT result = originalCreateDevice(direct3D, adapter, deviceType, focus, behaviorFlags, &applied.toDevice, device);
+  logParameters("deviceCreated", requested, applied.toDevice, result);
   if (FAILED(result)) {
     return result;
   }
   writeLogLine("INFO", "deviceAdapter adapter=%u deviceType=%d behaviorFlags=0x%08lX", adapter, deviceType, behaviorFlags);
-  *parameters = applied;
+  acceptParameters(*device, applied, parameters);
   focusWindow = focus;
-  adoptGameWindow(presentWindow(applied), applied.BackBufferWidth, applied.BackBufferHeight, requested.Windowed == FALSE);
-  hookDevice(*device);
+  adoptGameWindow(presentWindow(*parameters), parameters->BackBufferWidth, parameters->BackBufferHeight, requested.Windowed == FALSE);
+  if (presentation == Presentation::copy) {
+    queueHooks();
+    hookDevice(*device);
+    applyQueuedHooks();
+  }
   return result;
 }
 
+static IDirect3DDevice9Ex* createSampleDevice(IDirect3D9Ex* direct3D, HWND window, DWORD behavior) {
+  D3DPRESENT_PARAMETERS parameters = {};
+  parameters.Windowed = TRUE;
+  parameters.SwapEffect = D3DSWAPEFFECT_DISCARD;
+  parameters.hDeviceWindow = window;
+  IDirect3DDevice9Ex* device = nullptr;
+  // Without FPU_PRESERVE Direct3D would leave the game's thread computing in single precision.
+  const DWORD always = D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_NOWINDOWCHANGES | D3DCREATE_FPU_PRESERVE;
+  HRESULT result = direct3D->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window, always | behavior, &parameters, nullptr, &device);
+  if (FAILED(result)) {
+    fatalError("Flip presentation: no Direct3D 9Ex device (0x%08lX)", static_cast<unsigned long>(result));
+  }
+  // Windows' compatibility layer puts wrappers over some methods of a new device (Reset, Release), and Direct3D puts its own
+  // back over them once a state block is recorded. The hooks belong on Direct3D's own, which are called either way.
+  IDirect3DStateBlock9* recorded = nullptr;
+  result = device->BeginStateBlock();
+  if (SUCCEEDED(result)) {
+    result = device->EndStateBlock(&recorded);
+  }
+  if (FAILED(result)) {
+    fatalError("Flip presentation: no state block (0x%08lX)", static_cast<unsigned long>(result));
+  }
+  recorded->Release();
+  return device;
+}
+
+// With flip, the hooks go in with devices of our own before the game's exists, so they lie beneath those other plugins put
+// in when it does: what these draw at Present is on the canvas before it is copied.
+static void prepareFlip(IDirect3D9* direct3D) {
+  IDirect3D9Ex* extended = nullptr;
+  const HWND window = CreateWindowExA(WS_EX_NOACTIVATE, "STATIC", "", WS_POPUP, 0, 0, 8, 8, nullptr, nullptr, nullptr, nullptr);
+  if (window == nullptr) {
+    fatalError("Flip presentation: no window for a sample device (error %lu)", GetLastError());
+  }
+  const HRESULT result = direct3D->QueryInterface(__uuidof(IDirect3D9Ex), reinterpret_cast<void**>(&extended));
+  if (FAILED(result)) {
+    fatalError("Flip presentation: Direct3D is not the extended one (0x%08lX)", static_cast<unsigned long>(result));
+  }
+  IDirect3DDevice9Ex* const device = createSampleDevice(extended, window, 0);
+  IDirect3DDevice9Ex* const multithreadedDevice = createSampleDevice(extended, window, D3DCREATE_MULTITHREADED);
+  queueHooks();
+  installManagedResources(device, multithreadedDevice);
+  installFlipPresentation(device);
+  hookDevice(device);
+  applyQueuedHooks();
+  multithreadedDevice->Release();
+  device->Release();
+  extended->Release();
+  DestroyWindow(window);
+}
+
 static void onDirect3DCreated(IDirect3D9* direct3D) {
+  if (presentation == Presentation::flip) {
+    prepareFlip(direct3D);
+  }
   hookMethod("IDirect3D9::CreateDevice", direct3D, direct3DCreateDeviceSlot, &createDeviceDetour, &originalCreateDevice);
 }
 
 void installDirect3DHooks(const Configuration& configuration) {
   monitor = configuration.monitor;
   renderResolution = configuration.renderResolution;
-  whenDirect3D9IsCreated(&onDirect3DCreated);
+  presentation = configuration.presentation;
+  whenDirect3D9IsCreated(&onDirect3DCreated, presentation == Presentation::flip);
 }

@@ -18,7 +18,7 @@ struct HookedTarget {
   char name[targetNameCapacity];
 };
 
-static const size_t hookedTargetCapacity = 64;
+static const size_t hookedTargetCapacity = 128;
 static HookedTarget hookedTargets[hookedTargetCapacity];
 static size_t hookedTargetCount = 0;
 static bool isInitialized = false;
@@ -66,6 +66,19 @@ void initializeHookRegistry() {
   requireMinHookSuccess(MH_Initialize(), "initialize", "itself");
   isInitialized = true;
   queueingThreadID = GetCurrentThreadId();
+}
+
+void queueHooks() {
+  if (!isInitialized) {
+    fatalError("queueHooks called before initializeHookRegistry");
+  }
+  AcquireSRWLockExclusive(&registryLock);
+  if (queueingThreadID != 0) {
+    ReleaseSRWLockExclusive(&registryLock);
+    fatalError("queueHooks called while the hooks of thread %lu wait already", queueingThreadID);
+  }
+  queueingThreadID = GetCurrentThreadId();
+  ReleaseSRWLockExclusive(&registryLock);
 }
 
 void applyQueuedHooks() {

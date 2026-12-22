@@ -6,8 +6,12 @@
 // for applyQueuedHooks, which enables them together; every other hook is enabled as it is installed.
 void initializeHookRegistry();
 
-// Enables the hooks waiting since initializeHookRegistry, on the thread that called it, once. A plugin's CompleteLoad
-// calls it when its Load returns; nothing when the registry was never initialized.
+// Has the hooks installed on this thread from now on wait for applyQueuedHooks again: for several that go in together while
+// the game runs, when enabling them one at a time would stop its threads as often, tens of milliseconds a time.
+void queueHooks();
+
+// Enables the hooks waiting since initializeHookRegistry or queueHooks, on the thread that called it, once each. A plugin's
+// CompleteLoad calls it when its Load returns; nothing when the registry was never initialized.
 void applyQueuedHooks();
 
 // Looks up an export in a module that is already loaded. Fatal when missing.

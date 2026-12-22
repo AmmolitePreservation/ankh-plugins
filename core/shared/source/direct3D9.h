@@ -20,8 +20,9 @@ typedef HRESULT (STDMETHODCALLTYPE* SwapChainPresentFunction)(IDirect3DSwapChain
 
 // Calls back once with the first IDirect3D9 the game creates, on the thread creating it and before the game has
 // it. Every IDirect3D9 shares one method table, so hooks on this object's methods cover the ones created later.
-// initializeHookRegistry comes first.
-void whenDirect3D9IsCreated(void (*callback)(IDirect3D9* direct3D));
+// initializeHookRegistry comes first. With isExtended the game gets a Direct3D 9Ex object each time it asks for a plain
+// one, and the callback too; both kinds, and the devices they make, share their methods, so other plugins' hooks cover it.
+void whenDirect3D9IsCreated(void (*callback)(IDirect3D9* direct3D), bool isExtended = false);
 
 // Hooks the two ways a game presents a frame, the device's Present and its implicit swap chain's, once each
 // however many devices come. One can call the other, so a detour that must act once a frame counts its depth.

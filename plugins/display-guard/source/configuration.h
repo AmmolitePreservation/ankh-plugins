@@ -4,10 +4,12 @@
 #include <vector>
 
 enum class RenderResolution { native, game };
+enum class Presentation { copy, flip };
 
 struct Configuration {
   std::string monitor;
   RenderResolution renderResolution;
+  Presentation presentation;
   bool startMinimized;
   bool releaseInput;
   bool confineCursor;

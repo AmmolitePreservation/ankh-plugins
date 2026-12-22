@@ -44,8 +44,9 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
     GetCurrentThreadId());
 
   const Configuration configuration = loadConfiguration(pluginDirectory);
-  writeLogLine("INFO", "configurationLoaded monitor=%s renderResolution=%s startMinimized=%s releaseInput=%s confineCursor=%s",
+  writeLogLine("INFO", "configurationLoaded monitor=%s renderResolution=%s presentation=%s startMinimized=%s releaseInput=%s confineCursor=%s",
     configuration.monitor.c_str(), configuration.renderResolution == RenderResolution::native ? "native" : "game",
+    configuration.presentation == Presentation::flip ? "flip" : "copy",
     configuration.startMinimized ? "true" : "false", configuration.releaseInput ? "true" : "false",
     configuration.confineCursor ? "true" : "false");
   writeLogLine("INFO", "windowModulesConfigured count=%zu", configuration.windowModules.size());

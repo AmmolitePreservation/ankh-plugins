@@ -60,7 +60,9 @@ static HRESULT STDMETHODCALLTYPE createDeviceDetour(IDirect3D9* direct3D, UINT a
     DWORD behaviorFlags, D3DPRESENT_PARAMETERS* parameters, IDirect3DDevice9** device) {
   const HRESULT result = originalCreateDevice(direct3D, adapter, deviceType, focus, behaviorFlags, parameters, device);
   if (SUCCEEDED(result) && device != nullptr && *device != nullptr) {
+    queueHooks();
     hookPresents(*device, &presentDetour, &originalPresent, &swapChainPresentDetour, &originalSwapChainPresent);
+    applyQueuedHooks();
   }
   return result;
 }
