@@ -50,6 +50,7 @@ static unsigned long fullReportCount = 0;
 static unsigned long repeatCount = 0;
 static unsigned long suppressedCount = 0;
 static unsigned long probeFaultCount = 0;
+static unsigned long managedNullCount = 0;
 struct ExpectedFault {
   uintptr_t address;
   const char* reason;
@@ -91,6 +92,20 @@ static bool isSystemProbeFault(DWORD code, uintptr_t address) {
   char location[MAX_PATH + 32];
   describeAddress(address, location, sizeof(location));
   return _strnicmp(location, "kernel32.dll+", 13) == 0 || _strnicmp(location, "kernelbase.dll+", 15) == 0;
+}
+
+// .NET turns a null reference in the code it compiled into an exception by letting the read fault. That code lies in no
+// module, and the address read is near zero.
+static bool isManagedNullReference(const EXCEPTION_RECORD* record, uintptr_t address) {
+  if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2 || record->ExceptionInformation[1] >= 0x10000) {
+    return false;
+  }
+  if (GetModuleHandleA("clr.dll") == nullptr && GetModuleHandleA("mscorwks.dll") == nullptr && GetModuleHandleA("coreclr.dll") == nullptr) {
+    return false;
+  }
+  MEMORY_BASIC_INFORMATION memory;
+  return VirtualQuery(reinterpret_cast<const void*>(address), &memory, sizeof(memory)) != 0 && memory.State == MEM_COMMIT &&
+    memory.Type == MEM_PRIVATE;
 }
 
 // Counts a fault at an expected address, logging it the first time.
@@ -175,6 +190,8 @@ static LONG CALLBACK firstChanceHandler(EXCEPTION_POINTERS* exception) {
   EnterCriticalSection(&reportLock);
   if (isSystemProbeFault(record->ExceptionCode, address)) {
     probeFaultCount++;
+  } else if (isManagedNullReference(record, address)) {
+    managedNullCount++;
   } else {
     bool isRepeat = false;
     for (unsigned long reportIndex = 0; reportIndex < fullReportCount; reportIndex++) {
@@ -302,6 +319,6 @@ void writeCrashTotals() {
     expectedCount += expectedFaults[index].count;
   }
   writeLogLine("INFO",
-    "sessionTotals fullReports=%lu repeats=%lu suppressed=%lu systemProbeFaultsIgnored=%lu expectedFaults=%ld fatal=%ld",
-    fullReportCount, repeatCount, suppressedCount, probeFaultCount, expectedCount, fatalCount);
+    "sessionTotals fullReports=%lu repeats=%lu suppressed=%lu systemProbeFaultsIgnored=%lu managedNullReferencesIgnored=%lu expectedFaults=%ld fatal=%ld",
+    fullReportCount, repeatCount, suppressedCount, probeFaultCount, managedNullCount, expectedCount, fatalCount);
 }
