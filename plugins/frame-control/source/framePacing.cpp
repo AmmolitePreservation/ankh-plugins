@@ -3,6 +3,7 @@
 #include "direct3D8.h"
 #include "direct3D9.h"
 #include "framePacer.h"
+#include "gameFrameSleep.h"
 #include "gameLoading.h"
 #include "hookRegistry.h"
 #include "methodTable.h"
@@ -91,6 +92,7 @@ void installFramePacing(const Configuration& configuration) {
     writeLogLine("INFO", "framePacingOff");
     return;
   }
+  replaceGameFrameSleep();
   startFramePacer(configuration.foregroundFramesPerSecond, configuration.backgroundFramesPerSecond);
   whenDirect3D9IsCreated(&onDirect3DCreated);
   whenDirect3D8IsCreated(&onDirect3D8Created);
