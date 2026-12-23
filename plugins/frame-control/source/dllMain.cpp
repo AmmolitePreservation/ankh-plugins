@@ -3,6 +3,7 @@
 #include "fatalError.h"
 #include "framePacer.h"
 #include "framePacing.h"
+#include "frameTimes.h"
 #include "hookRegistry.h"
 #include "sessionLog.h"
 #include "pluginHost.h"
@@ -37,6 +38,7 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
     configuration.foregroundFramesPerSecond, configuration.backgroundFramesPerSecond);
 
   initializeHookRegistry();
+  installFrameTimes(host);
   installFramePacing(configuration);
   writeLogLine("INFO", "loadComplete");
   return 0;

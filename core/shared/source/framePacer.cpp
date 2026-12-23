@@ -9,6 +9,8 @@
 static unsigned long foregroundRate = 0;
 static unsigned long backgroundRate = 0;
 static HANDLE timer = nullptr;
+// A game can present from two threads, through its device and through a swap chain; the second waits for the first's turn.
+static SRWLOCK turnLock = SRWLOCK_INIT;
 static LONGLONG countsPerSecond = 0;
 static LONGLONG previousPresent = 0;
 static unsigned long previousFramesPerSecond = 0;
@@ -37,12 +39,14 @@ void startFramePacer(unsigned long foregroundFramesPerSecond, unsigned long back
 }
 
 void changeFrameRate(bool isForeground, unsigned long framesPerSecond) {
+  AcquireSRWLockExclusive(&turnLock);
   (isForeground ? foregroundRate : backgroundRate) = framesPerSecond;
+  ReleaseSRWLockExclusive(&turnLock);
 }
 
 // A frame is due one interval after the one before it. The interval starts over when the rate changes, so a
 // game coming back to the foreground is not held to its background rate for one more frame.
-void paceFrame() {
+static void takeTurn() {
   const unsigned long framesPerSecond = isGameInForeground() ? foregroundRate : backgroundRate;
   if (framesPerSecond != previousFramesPerSecond) {
     writeLogLine("INFO", "frameRateLimited framesPerSecond=%lu", framesPerSecond);
@@ -65,4 +69,10 @@ void paceFrame() {
   }
   previousPresent = presentedAt;
   previousFramesPerSecond = framesPerSecond;
+}
+
+void paceFrame() {
+  AcquireSRWLockExclusive(&turnLock);
+  takeTurn();
+  ReleaseSRWLockExclusive(&turnLock);
 }

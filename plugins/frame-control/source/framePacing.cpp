@@ -3,6 +3,7 @@
 #include "direct3D8.h"
 #include "direct3D9.h"
 #include "framePacer.h"
+#include "frameTimes.h"
 #include "gameFrameSleep.h"
 #include "gameLoading.h"
 #include "hookRegistry.h"
@@ -23,9 +24,10 @@ static thread_local unsigned presentDepth = 0;
 static bool isPacing = false;
 
 static void paceGameFrame() {
-  if (!isGameLoading()) {
+  if (isPacing && !isGameLoading()) {
     paceFrame();
   }
+  noteFrame();
 }
 
 // An OpenGL game presents with SwapBuffers.
@@ -95,17 +97,17 @@ bool isFramePacingOn() {
 }
 
 void installFramePacing(const Configuration& configuration) {
-  if (configuration.foregroundFramesPerSecond == 0 && configuration.backgroundFramesPerSecond == 0) {
+  isPacing = configuration.foregroundFramesPerSecond != 0 || configuration.backgroundFramesPerSecond != 0;
+  if (isPacing) {
+    replaceGameFrameSleep();
+    startFramePacer(configuration.foregroundFramesPerSecond, configuration.backgroundFramesPerSecond);
+    writeLogLine("INFO", "framePacingEnabled foregroundFPS=%lu backgroundFPS=%lu", configuration.foregroundFramesPerSecond,
+      configuration.backgroundFramesPerSecond);
+  } else {
     writeLogLine("INFO", "framePacingOff");
-    return;
   }
-  isPacing = true;
-  replaceGameFrameSleep();
-  startFramePacer(configuration.foregroundFramesPerSecond, configuration.backgroundFramesPerSecond);
   whenDirect3D9IsCreated(&onDirect3DCreated);
   whenDirect3D8IsCreated(&onDirect3D8Created);
   installImportHook(GetModuleHandleA(nullptr), "gdi32.dll", "SwapBuffers", reinterpret_cast<void*>(&swapBuffersDetour),
     reinterpret_cast<void**>(&originalSwapBuffers));
-  writeLogLine("INFO", "framePacingEnabled foregroundFPS=%lu backgroundFPS=%lu", configuration.foregroundFramesPerSecond,
-    configuration.backgroundFramesPerSecond);
 }
