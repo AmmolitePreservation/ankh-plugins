@@ -13,6 +13,8 @@ struct GameDefinition {
   std::string launcherName;
   // The system DLL the game's loader stands in for, without .dll.
   std::string loaderName;
+  // No program of the game's folder gets exclusive fullscreen or another display mode (exclusiveFullscreen=refused).
+  bool refusesExclusiveFullscreen;
   bool namesBuild;
   unsigned long timeDateStamp;
 };

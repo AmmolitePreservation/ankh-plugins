@@ -1,6 +1,7 @@
 #include "buildCommit.h"
 #include "entryPointHook.h"
 #include "fatalError.h"
+#include "fullscreenRefusal.h"
 #include "gameDefinition.h"
 #include "hookRegistry.h"
 #include "lateStart.h"
@@ -111,11 +112,12 @@ static void requireGameBuild() {
   }
 }
 
-// Runs on the main thread outside the loader lock: at the game's entry point, or after a late load at the unpacked
-// game's first startup call.
-static void runLoader() {
-  const std::string clientFolder = resolveModuleDirectory(loaderModule);
-  const std::string pluginsDirectory = clientFolder + "\\" + pluginsFolderName;
+static std::string pluginsDirectoryPath() {
+  return resolveModuleDirectory(loaderModule) + "\\" + pluginsFolderName;
+}
+
+static void openLog() {
+  const std::string pluginsDirectory = pluginsDirectoryPath();
   requireDirectory(pluginsDirectory, pluginsFolderName);
   SYSTEMTIME now;
   GetLocalTime(&now);
@@ -123,12 +125,28 @@ static void runLoader() {
     now.wMinute, now.wSecond);
   openSessionLog(pluginsDirectory, pluginName, sessionStamp);
   logExecutable();
+}
+
+static void guardFullscreen(bool getsPlugins) {
+  if (game.refusesExclusiveFullscreen) {
+    refuseExclusiveFullscreen(getsPlugins);
+  }
+}
+
+// Runs on the main thread outside the loader lock: at the game's entry point, or after a late load at the unpacked
+// game's first startup call.
+static void runLoader() {
+  const std::string pluginsDirectory = pluginsDirectoryPath();
+  if (!isLateStart) {
+    openLog();
+  }
   requireGameBuild();
   if (isLateStart) {
     writeLogLine("INFO", "startMode mode=late trigger=%s", lateStartTrigger());
   } else {
     writeLogLine("INFO", "startMode mode=entryPoint");
     initializeHookRegistry();
+    guardFullscreen(true);
   }
   installPumpHooks(GetCurrentThreadId());
   if (!isLateStart) {
@@ -149,13 +167,21 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved
     loadSystemProxyLibrary();
     readGame();
     if (executableRole() == ExecutableRole::other) {
+      if (game.refusesExclusiveFullscreen) {
+        openLog();
+        initializeHookRegistry();
+        guardFullscreen(false);
+        applyQueuedHooks();
+      }
       return TRUE;
     }
     // A null reserved pointer means LoadLibrary at runtime: the entry point has already run, so the plugins start at the
     // unpacked game's first startup call instead.
     if (reserved == nullptr) {
       isLateStart = true;
+      openLog();
       initializeHookRegistry();
+      guardFullscreen(true);
       installLateStart(&runLoader);
       applyQueuedHooks();
     } else {
