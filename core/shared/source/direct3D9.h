@@ -46,7 +46,7 @@ void whenDevice9IsCreated(void (*callback)(const CreatedDevice9& created));
 // Direct3D's own function behind a method of the device. Windows' compatibility layer puts wrappers over some methods of every
 // new device, Reset, CreateAdditionalSwapChain and Release among them, and Direct3D takes them off again once the game records
 // a state block: a hook on the wrapper would then no longer be called, and one on Direct3D's own function is either way. For a
-// device the game does not have yet.
+// device the game does not have yet. A slot of 9Ex's own methods is for a 9Ex device.
 void* ownDeviceMethod(IDirect3DDevice9* device, size_t slot);
 
 // hookMethod on ownDeviceMethod.

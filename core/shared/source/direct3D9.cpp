@@ -131,10 +131,12 @@ void whenDevice9IsCreated(void (*callback)(const CreatedDevice9& created)) {
 }
 
 void* ownDeviceMethod(IDirect3DDevice9* device, size_t slot) {
-  const size_t methodCount = 119;
+  const size_t plainMethodCount = 119;
+  const size_t extendedMethodCount = 134;
+  const size_t methodCount = slot < plainMethodCount ? plainMethodCount : extendedMethodCount;
   void** const table = *reinterpret_cast<void***>(device);
-  void* wrapped[methodCount];
-  memcpy(wrapped, table, sizeof(wrapped));
+  void* wrapped[extendedMethodCount];
+  memcpy(wrapped, table, methodCount * sizeof(void*));
   IDirect3DStateBlock9* recorded = nullptr;
   HRESULT result = device->BeginStateBlock();
   if (SUCCEEDED(result)) {
