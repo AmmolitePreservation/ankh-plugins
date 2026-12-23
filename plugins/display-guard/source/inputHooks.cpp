@@ -14,19 +14,27 @@
 #include <dinput.h>
 
 typedef HRESULT (WINAPI* DirectInput8CreateFunction)(HINSTANCE, DWORD, REFIID, void**, IUnknown*);
+// dinput.dll, for games made before DirectX 8.
+typedef HRESULT (WINAPI* DirectInputCreateFunction)(HINSTANCE, DWORD, void**, IUnknown*);
+typedef HHOOK (WINAPI* SetWindowsHookExFunction)(int, HOOKPROC, HINSTANCE, DWORD);
 typedef HRESULT (STDMETHODCALLTYPE* CreateInputDeviceFunction)(void*, REFGUID, void**, IUnknown*);
 typedef HRESULT (STDMETHODCALLTYPE* SetCooperativeLevelFunction)(void*, HWND, DWORD);
 typedef BOOL (WINAPI* SetCursorPosFunction)(int, int);
 typedef BOOL (WINAPI* ClipCursorFunction)(const RECT*);
 typedef SHORT (WINAPI* GetAsyncKeyStateFunction)(int);
 
-// Slots in the method tables of IDirectInput8 and IDirectInputDevice8, the same in their ANSI and Unicode forms.
+// Slots in the method tables of IDirectInput8 and IDirectInputDevice8, the same in their ANSI and Unicode forms and in the
+// interfaces of dinput.dll.
 static const size_t directInputCreateDeviceSlot = 3;
 static const size_t inputDeviceSetCooperativeLevelSlot = 13;
 
 static DirectInput8CreateFunction originalDirectInput8Create = nullptr;
 static CreateInputDeviceFunction originalCreateInputDevice = nullptr;
 static SetCooperativeLevelFunction originalSetCooperativeLevel = nullptr;
+static DirectInputCreateFunction originalDirectInputCreate = nullptr;
+static CreateInputDeviceFunction originalCreateOldInputDevice = nullptr;
+static SetCooperativeLevelFunction originalSetOldCooperativeLevel = nullptr;
+static SetWindowsHookExFunction originalSetWindowsHookExA = nullptr;
 static SetCursorPosFunction originalSetCursorPos = nullptr;
 static ClipCursorFunction originalClipCursor = nullptr;
 static GetAsyncKeyStateFunction originalGetAsyncKeyState = nullptr;
@@ -54,13 +62,54 @@ static const char* deviceKind(void* device) {
   }
 }
 
-static HRESULT STDMETHODCALLTYPE setCooperativeLevelDetour(void* device, HWND window, DWORD requested) {
+static HRESULT setReleasedCooperativeLevel(SetCooperativeLevelFunction original, void* device, HWND window, DWORD requested) {
   const DWORD applied = (requested & ~static_cast<DWORD>(DISCL_EXCLUSIVE | DISCL_BACKGROUND | DISCL_NOWINKEY))
     | DISCL_NONEXCLUSIVE | DISCL_FOREGROUND;
-  const HRESULT result = originalSetCooperativeLevel(device, window, applied);
+  const HRESULT result = original(device, window, applied);
   writeLogLine(SUCCEEDED(result) ? "INFO" : "ERROR", "cooperativeLevelSet device=%s requested=0x%02lX applied=0x%02lX result=0x%08lX",
     deviceKind(device), requested, applied, static_cast<unsigned long>(result));
   return result;
+}
+
+static HRESULT STDMETHODCALLTYPE setCooperativeLevelDetour(void* device, HWND window, DWORD requested) {
+  return setReleasedCooperativeLevel(originalSetCooperativeLevel, device, window, requested);
+}
+
+static HRESULT STDMETHODCALLTYPE setOldCooperativeLevelDetour(void* device, HWND window, DWORD requested) {
+  return setReleasedCooperativeLevel(originalSetOldCooperativeLevel, device, window, requested);
+}
+
+static HRESULT STDMETHODCALLTYPE createOldInputDeviceDetour(void* directInput, REFGUID deviceID, void** device, IUnknown* outer) {
+  const HRESULT result = originalCreateOldInputDevice(directInput, deviceID, device, outer);
+  if (SUCCEEDED(result) && device != nullptr && *device != nullptr) {
+    hookMethod("dinput IDirectInputDevice::SetCooperativeLevel", *device, inputDeviceSetCooperativeLevelSlot, &setOldCooperativeLevelDetour,
+      &originalSetOldCooperativeLevel);
+  }
+  return result;
+}
+
+static HRESULT WINAPI directInputCreateDetour(HINSTANCE instance, DWORD version, void** directInput, IUnknown* outer) {
+  const HRESULT result = originalDirectInputCreate(instance, version, directInput, outer);
+  if (SUCCEEDED(result) && directInput != nullptr && *directInput != nullptr) {
+    hookMethod("dinput IDirectInput::CreateDevice", *directInput, directInputCreateDeviceSlot, &createOldInputDeviceDetour,
+      &originalCreateOldInputDevice);
+  }
+  return result;
+}
+
+static void hookDirectInputCreate() {
+  installExportHook("dinput.dll", "DirectInputCreateA", reinterpret_cast<void*>(&directInputCreateDetour),
+    reinterpret_cast<void**>(&originalDirectInputCreate));
+}
+
+// A low-level hook sees every key and mouse movement on the machine, whichever window they are for.
+static HHOOK WINAPI setWindowsHookExDetour(int kind, HOOKPROC procedure, HINSTANCE module, DWORD threadID) {
+  if (kind == WH_KEYBOARD_LL || kind == WH_MOUSE_LL) {
+    writeLogLine("INFO", "systemInputHookRefused kind=%d", kind);
+    SetLastError(ERROR_ACCESS_DENIED);
+    return nullptr;
+  }
+  return originalSetWindowsHookExA(kind, procedure, module, threadID);
 }
 
 static HRESULT STDMETHODCALLTYPE createInputDeviceDetour(void* directInput, REFGUID deviceID, void** device, IUnknown* outer) {
@@ -189,6 +238,8 @@ void installInputHooks(const Configuration& configuration) {
     return;
   }
   whenModuleLoads("dinput8.dll", &hookDirectInput8Create);
+  whenModuleLoads("dinput.dll", &hookDirectInputCreate);
+  hookUser32("SetWindowsHookExA", &setWindowsHookExDetour, &originalSetWindowsHookExA);
   hookUser32("SetCursorPos", &setCursorPosDetour, &originalSetCursorPos);
   hookUser32("GetAsyncKeyState", &getAsyncKeyStateDetour, &originalGetAsyncKeyState);
   writeLogLine("INFO", "inputReleased");

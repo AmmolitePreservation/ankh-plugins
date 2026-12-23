@@ -1,5 +1,6 @@
 #include "buildCommit.h"
 #include "configuration.h"
+#include "direct3D8Hooks.h"
 #include "direct3DHooks.h"
 #include "openGLHooks.h"
 #include "openGLPresenter.h"
@@ -87,6 +88,7 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
   prepareGameDisplay(host, target);
   installGameWindowHooks(configuration);
   installDirect3DHooks(configuration);
+  installDirect3D8Hooks(configuration);
   installOpenGLHooks(configuration);
   installOpenGLPresenter();
   installInputHooks(configuration);
