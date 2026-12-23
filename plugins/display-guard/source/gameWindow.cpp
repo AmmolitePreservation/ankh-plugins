@@ -30,6 +30,7 @@ typedef BOOL (WINAPI* GetWindowRectFunction)(HWND, RECT*);
 typedef BOOL (WINAPI* ConvertPointFunction)(HWND, POINT*);
 typedef BOOL (WINAPI* SetForegroundWindowFunction)(HWND);
 typedef BOOL (WINAPI* ShowWindowFunction)(HWND, int);
+typedef int (WINAPI* GetSystemMetricsFunction)(int);
 typedef LONG (WINAPI* ChangeDisplaySettingsAFunction)(DEVMODEA*, DWORD);
 typedef LONG (WINAPI* ChangeDisplaySettingsWFunction)(DEVMODEW*, DWORD);
 typedef LONG (WINAPI* ChangeDisplaySettingsExAFunction)(LPCSTR, DEVMODEA*, HWND, DWORD, LPVOID);
@@ -61,6 +62,7 @@ static ConvertPointFunction originalClientToScreen = nullptr;
 static ConvertPointFunction originalScreenToClient = nullptr;
 static SetForegroundWindowFunction originalSetForegroundWindow = nullptr;
 static ShowWindowFunction originalShowWindow = nullptr;
+static GetSystemMetricsFunction originalGetSystemMetrics = nullptr;
 static ChangeDisplaySettingsAFunction originalChangeDisplaySettingsA = nullptr;
 static ChangeDisplaySettingsWFunction originalChangeDisplaySettingsW = nullptr;
 static ChangeDisplaySettingsExAFunction originalChangeDisplaySettingsExA = nullptr;
@@ -477,6 +479,16 @@ static BOOL WINAPI moveWindowDetour(HWND window, int left, int top, int width, i
   return TRUE;
 }
 
+// The size of the screen, to a game, is the primary monitor's, and some render no larger than that in a window. A game is
+// told the size of the monitor it covers.
+static int WINAPI getSystemMetricsDetour(int index) {
+  if (index != SM_CXSCREEN && index != SM_CYSCREEN) {
+    return originalGetSystemMetrics(index);
+  }
+  const RECT target = monitorRectangle(monitor);
+  return index == SM_CXSCREEN ? target.right - target.left : target.bottom - target.top;
+}
+
 static BOOL WINAPI getClientRectDetour(HWND window, RECT* rectangle) {
   const GameWindow game = currentGame();
   if (rectangle == nullptr || window == nullptr || window != game.window || game.backBufferWidth == 0) {
@@ -609,6 +621,7 @@ void installGameWindowHooks(const Configuration& configuration) {
   hookedCount += hookUser32("ChangeDisplaySettingsExW", &changeDisplaySettingsExWDetour, &originalChangeDisplaySettingsExW);
   hookedCount += hookUser32("SetWindowPos", &setWindowPosDetour, &originalSetWindowPos);
   hookedCount += hookUser32("MoveWindow", &moveWindowDetour, &originalMoveWindow);
+  hookUser32("GetSystemMetrics", &getSystemMetricsDetour, &originalGetSystemMetrics);
   hookedCount += hookUser32("GetClientRect", &getClientRectDetour, &originalGetClientRect);
   hookedCount += hookUser32("GetWindowRect", &getWindowRectDetour, &originalGetWindowRect);
   hookedCount += hookUser32("ClientToScreen", &clientToScreenDetour, &originalClientToScreen);
