@@ -65,8 +65,7 @@ target_compile_options(minhook PRIVATE /O2 /Gy /Brepro)
 
 function(applyCompileSettings targetName)
   # MSVC deprecates the bounded C string functions the code uses in favor of its _s variants.
-  target_compile_definitions(${targetName} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _HAS_EXCEPTIONS=0 _CRT_SECURE_NO_WARNINGS
-    "ankhPluginsBuildCommit=\"${ankhPluginsBuildCommit}\"")
+  target_compile_definitions(${targetName} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _HAS_EXCEPTIONS=0 _CRT_SECURE_NO_WARNINGS)
   target_compile_options(${targetName} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /WX /EHs-c- /GR- /Gy /utf-8 /O2 /Brepro>)
 endfunction()
 
@@ -92,7 +91,12 @@ endfunction()
 
 # What every DLL is linked with. Function-level linking lets the linker drop what a DLL does not use.
 file(GLOB sharedSources CONFIGURE_DEPENDS "${coreDirectory}/shared/source/*.cpp")
-add_library(shared STATIC EXCLUDE_FROM_ALL ${sharedSources})
+file(CONFIGURE OUTPUT "${generatedDirectory}/buildCommit.cpp" CONTENT [[
+#include "buildCommit.h"
+
+const char buildCommit[] = "@ankhPluginsBuildCommit@";
+]] @ONLY)
+add_library(shared STATIC EXCLUDE_FROM_ALL ${sharedSources} "${generatedDirectory}/buildCommit.cpp")
 target_include_directories(shared PUBLIC "${coreDirectory}/shared/source")
 target_link_libraries(shared PUBLIC minhook)
 applyCompileSettings(shared)

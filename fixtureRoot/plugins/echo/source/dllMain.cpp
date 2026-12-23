@@ -1,3 +1,4 @@
+#include "buildCommit.h"
 #include "fatalError.h"
 #include "handlerName.h"
 #include "pluginHost.h"
@@ -9,10 +10,6 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
-
-#ifndef ankhPluginsBuildCommit
-#error "ankhPluginsBuildCommit must be defined by the build (see build.ps1)"
-#endif
 
 // The plugin the loader's tests load into the fixture game: its commands exercise every way the loader answers a
 // plugin command, its pump callback shows which thread the loader runs callbacks on, and its one handler shows whether
@@ -103,7 +100,7 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
   isLoaded = true;
   setFatalErrorTitle(pluginName);
   openSessionLog(host->pluginDirectory, pluginName, host->sessionStamp);
-  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", echoVersion, ankhPluginsBuildCommit,
+  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", echoVersion, buildCommit,
     host->mainThreadID);
   gameMainThreadID = host->mainThreadID;
   removePumpCallback = host->removePumpCallback;

@@ -1,3 +1,4 @@
+#include "buildCommit.h"
 #include "fatalError.h"
 #include "hookRegistry.h"
 #include "sessionLog.h"
@@ -9,10 +10,6 @@
 
 #include <cstring>
 #include <string>
-
-#ifndef ankhPluginsBuildCommit
-#error "ankhPluginsBuildCommit must be defined by the build (see build.ps1)"
-#endif
 
 struct DllNotificationData {
   ULONG flags;
@@ -134,7 +131,7 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
 
   setFatalErrorTitle(pluginName);
   openSessionLog(host->pluginDirectory, pluginName, host->sessionStamp);
-  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", introHoldVersion, ankhPluginsBuildCommit,
+  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", introHoldVersion, buildCommit,
     GetCurrentThreadId());
   char executablePath[MAX_PATH];
   const DWORD length = GetModuleFileNameA(nullptr, executablePath, sizeof(executablePath));

@@ -1,3 +1,4 @@
+#include "buildCommit.h"
 #include "entryPointHook.h"
 #include "fatalError.h"
 #include "gameDefinition.h"
@@ -15,10 +16,6 @@
 
 #include <cstdio>
 #include <string>
-
-#ifndef ankhPluginsBuildCommit
-#error "ankhPluginsBuildCommit must be defined by the build (see build.ps1)"
-#endif
 
 static const char* const pluginName = "loader";
 static const char* const loaderVersion = "0.1.0";
@@ -98,7 +95,7 @@ static void logExecutable() {
   const IMAGE_NT_HEADERS* headers = executableHeaders();
   // Not the command line: a launcher may put a login ticket on it.
   writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu executable=%s timeDateStamp=0x%08lX "
-    "sizeOfImage=0x%08lX imageBase=%p", loaderVersion, ankhPluginsBuildCommit, GetCurrentThreadId(), executablePath,
+    "sizeOfImage=0x%08lX imageBase=%p", loaderVersion, buildCommit, GetCurrentThreadId(), executablePath,
     headers->FileHeader.TimeDateStamp, headers->OptionalHeader.SizeOfImage,
     static_cast<const void*>(GetModuleHandleA(nullptr)));
 }

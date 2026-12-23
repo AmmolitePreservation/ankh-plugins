@@ -1,4 +1,5 @@
 #include "animationTiming.h"
+#include "buildCommit.h"
 #include "fatalError.h"
 #include "gameClock.h"
 #include "hookRegistry.h"
@@ -10,10 +11,6 @@
 #include <windows.h>
 
 #include <cstring>
-
-#ifndef ankhPluginsBuildCommit
-#error "ankhPluginsBuildCommit must be defined by the build (see build.ps1)"
-#endif
 
 static const char* const pluginName = "time-fixes";
 static const char* const timeFixesVersion = "0.1.0";
@@ -52,7 +49,7 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
 
   setFatalErrorTitle(pluginName);
   openSessionLog(host->pluginDirectory, pluginName, host->sessionStamp);
-  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", timeFixesVersion, ankhPluginsBuildCommit,
+  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", timeFixesVersion, buildCommit,
     GetCurrentThreadId());
   char executablePath[MAX_PATH];
   const DWORD length = GetModuleFileNameA(nullptr, executablePath, sizeof(executablePath));

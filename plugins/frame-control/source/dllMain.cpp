@@ -1,3 +1,4 @@
+#include "buildCommit.h"
 #include "configuration.h"
 #include "fatalError.h"
 #include "framePacer.h"
@@ -9,10 +10,6 @@
 #include <windows.h>
 
 #include <string>
-
-#ifndef ankhPluginsBuildCommit
-#error "ankhPluginsBuildCommit must be defined by the build (see build.ps1)"
-#endif
 
 static const char* const pluginName = "frame-control";
 static const char* const frameControlVersion = "0.1.0";
@@ -32,7 +29,7 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
   setFatalErrorTitle(pluginName);
   const std::string pluginDirectory = host->pluginDirectory;
   openSessionLog(pluginDirectory, pluginName, host->sessionStamp);
-  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", frameControlVersion, ankhPluginsBuildCommit,
+  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", frameControlVersion, buildCommit,
     GetCurrentThreadId());
 
   const Configuration configuration = loadConfiguration(pluginDirectory);

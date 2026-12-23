@@ -1,3 +1,4 @@
+#include "buildCommit.h"
 #include "coordination.h"
 #include "fatalError.h"
 #include "hookRegistry.h"
@@ -5,10 +6,6 @@
 #include "sessionLog.h"
 
 #include <windows.h>
-
-#ifndef ankhPluginsBuildCommit
-#error "ankhPluginsBuildCommit must be defined by the build (see build.ps1)"
-#endif
 
 static const char* const pluginName = "coordination";
 static const char* const coordinationVersion = "0.1.0";
@@ -27,7 +24,7 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
 
   setFatalErrorTitle(pluginName);
   openSessionLog(host->pluginDirectory, pluginName, host->sessionStamp);
-  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", coordinationVersion, ankhPluginsBuildCommit,
+  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", coordinationVersion, buildCommit,
     GetCurrentThreadId());
 
   initializeHookRegistry();

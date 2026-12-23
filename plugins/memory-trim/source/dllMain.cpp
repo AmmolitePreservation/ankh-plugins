@@ -1,3 +1,4 @@
+#include "buildCommit.h"
 #include "configuration.h"
 #include "fatalError.h"
 #include "pluginHost.h"
@@ -7,10 +8,6 @@
 #include <windows.h>
 
 #include <string>
-
-#ifndef ankhPluginsBuildCommit
-#error "ankhPluginsBuildCommit must be defined by the build (see build.ps1)"
-#endif
 
 static const char* const pluginName = "memory-trim";
 static const char* const memoryTrimVersion = "0.1.0";
@@ -30,7 +27,7 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
   setFatalErrorTitle(pluginName);
   const std::string pluginDirectory = host->pluginDirectory;
   openSessionLog(pluginDirectory, pluginName, host->sessionStamp);
-  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", memoryTrimVersion, ankhPluginsBuildCommit,
+  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", memoryTrimVersion, buildCommit,
     GetCurrentThreadId());
 
   const Configuration configuration = loadConfiguration(pluginDirectory);

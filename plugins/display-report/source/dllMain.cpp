@@ -1,3 +1,4 @@
+#include "buildCommit.h"
 #include "displayReport.h"
 #include "focusReport.h"
 #include "fatalError.h"
@@ -10,10 +11,6 @@
 #include <windows.h>
 
 #include <string>
-
-#ifndef ankhPluginsBuildCommit
-#error "ankhPluginsBuildCommit must be defined by the build (see build.ps1)"
-#endif
 
 static const char* const pluginName = "display-report";
 static const char* const displayReportVersion = "0.1.0";
@@ -32,7 +29,7 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
 
   setFatalErrorTitle(pluginName);
   openSessionLog(host->pluginDirectory, pluginName, host->sessionStamp);
-  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", displayReportVersion, ankhPluginsBuildCommit,
+  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", displayReportVersion, buildCommit,
     GetCurrentThreadId());
   initializeHookRegistry();
   writeDisplayReport();
