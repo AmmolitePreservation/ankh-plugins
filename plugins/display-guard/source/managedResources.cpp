@@ -2,10 +2,13 @@
 
 #include "fatalError.h"
 #include "methodTable.h"
+#include "sessionLog.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <list>
 #include <memory>
-#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -15,109 +18,313 @@ const size_t deviceCreateVolumeTextureSlot = 24;
 const size_t deviceCreateCubeTextureSlot = 25;
 const size_t deviceCreateVertexBufferSlot = 26;
 const size_t deviceCreateIndexBufferSlot = 27;
-const size_t deviceGetTextureSlot = 64;
-const size_t deviceSetTextureSlot = 65;
-const size_t deviceDrawPrimitiveSlot = 81;
-const size_t deviceDrawIndexedPrimitiveSlot = 82;
-const size_t deviceDrawPrimitiveUPSlot = 83;
-const size_t deviceDrawIndexedPrimitiveUPSlot = 84;
 const size_t deviceSetStreamSourceSlot = 100;
-const size_t deviceGetStreamSourceSlot = 101;
 const size_t deviceSetIndicesSlot = 104;
-const size_t deviceGetIndicesSlot = 105;
-const size_t deviceDrawRectPatchSlot = 115;
-const size_t deviceDrawTriPatchSlot = 116;
-const size_t releaseSlot = 2;
 // The same slots in the tables of flat, cube and volume textures.
 const size_t textureSetLODSlot = 11;
 const size_t textureGetLODSlot = 12;
+const size_t textureGetLevelDescriptionSlot = 17;
 const size_t textureLockSlot = 19;
 const size_t textureUnlockSlot = 20;
 const size_t textureAddDirtySlot = 21;
+const size_t surfaceGetDescriptionSlot = 12;
 const size_t surfaceLockSlot = 13;
 const size_t surfaceUnlockSlot = 14;
 const size_t surfaceGetDCSlot = 15;
 const size_t surfaceReleaseDCSlot = 16;
+const size_t volumeGetDescriptionSlot = 8;
 const size_t volumeLockSlot = 9;
 const size_t volumeUnlockSlot = 10;
 const size_t bufferLockSlot = 11;
 const size_t bufferUnlockSlot = 12;
+const size_t bufferGetDescriptionSlot = 13;
 
-// What the game holds, with one reference of ours, and its twin on the graphics card.
-struct Pair {
-  IDirect3DResource9* owner = nullptr;
-  IDirect3DResource9* twin = nullptr;
-  IDirect3DDevice9* device = nullptr;
-  D3DRESOURCETYPE type = D3DRTYPE_TEXTURE;
-  DWORD usage = 0;
-  D3DFORMAT format = D3DFMT_UNKNOWN;
-  UINT bufferLength = 0;
-  DWORD vertexFormat = 0;
-  // Of a texture's levels, the first the graphics card holds (SetLOD).
-  DWORD firstLevel = 0;
-  unsigned locks = 0;
-  bool isWrittenTo = false;
-  bool isWaiting = false;
-  bool wasBound = false;
-  bool isDynamic = false;
-  // The next time the game binds it, it gets a new twin: smaller, or dynamic.
-  bool isReplacementDue = false;
-};
+const UINT cubeFaces = 6;
 
-bool isBuffer(const Pair& pair) {
-  return pair.type == D3DRTYPE_VERTEXBUFFER || pair.type == D3DRTYPE_INDEXBUFFER;
-}
+// Under this key a managed resource holds its Contents, and lets them go when it ends.
+const GUID contentsKey = { 0x4c1b4c0e, 0x6e9b, 0x4d0b, { 0x9d, 0x5c, 0x6e, 0x2f, 0x0c, 0x8a, 0x7b, 0x31 } };
 
-SRWLOCK pairsLock = SRWLOCK_INIT;
-std::unordered_map<void*, std::unique_ptr<Pair>> pairsByOwner;
-std::unordered_map<void*, Pair*> pairsByTwin;
-std::vector<Pair*> waiting;
-volatile LONG waitingCount = 0;
-ManagedTotals totals = {};
-// Set on a thread that holds the lock and calls Direct3D, whose hooks here then leave the pairs alone.
+std::atomic<long> textureCount = 0;
+std::atomic<long> bufferCount = 0;
+std::atomic<long long> copyBytes = 0;
+std::atomic<long long> uploadCount = 0;
+std::atomic<long long> uploadedBytes = 0;
+// Buffers with a copy that the game has not bound yet.
+std::atomic<long> unboundBuffers = 0;
+// Set while this file calls Direct3D on a resource of the game's, whose hooks then stand aside.
 thread_local bool isOwnCall = false;
-
-class PairsLocked {
-public:
-  PairsLocked() {
-    AcquireSRWLockExclusive(&pairsLock);
-  }
-  ~PairsLocked() {
-    ReleaseSRWLockExclusive(&pairsLock);
-  }
-  PairsLocked(const PairsLocked&) = delete;
-  PairsLocked& operator=(const PairsLocked&) = delete;
-};
-
-// One method of Direct3D may call another that is hooked too; only the game's own call counts.
-thread_local unsigned callDepth = 0;
-
-class HookedCall {
-public:
-  HookedCall() {
-    callDepth++;
-  }
-  ~HookedCall() {
-    callDepth--;
-  }
-  bool isTheGames() const {
-    return callDepth == 1 && !isOwnCall;
-  }
-  HookedCall(const HookedCall&) = delete;
-  HookedCall& operator=(const HookedCall&) = delete;
-};
 
 class OwnCalls {
 public:
-  OwnCalls() {
+  OwnCalls() : wasOwnCall(isOwnCall) {
     isOwnCall = true;
   }
   ~OwnCalls() {
-    isOwnCall = false;
+    isOwnCall = wasOwnCall;
   }
   OwnCalls(const OwnCalls&) = delete;
   OwnCalls& operator=(const OwnCalls&) = delete;
+
+private:
+  const bool wasOwnCall;
 };
+
+void requireResult(HRESULT result, const char* what) {
+  if (FAILED(result)) {
+    fatalError("Managed resources on Direct3D 9Ex: %s failed (0x%08lX)", what, static_cast<unsigned long>(result));
+  }
+}
+
+// How a format lays its pixels out: in blocks of so many pixels and bytes.
+struct PixelLayout {
+  UINT blockWidth;
+  UINT blockHeight;
+  UINT blockBytes;
+};
+
+PixelLayout layoutOf(D3DFORMAT format) {
+  switch (static_cast<DWORD>(format)) {
+    case D3DFMT_A8:
+    case D3DFMT_L8:
+    case D3DFMT_P8:
+    case D3DFMT_A4L4:
+    case D3DFMT_R3G3B2:
+      return { 1, 1, 1 };
+    case D3DFMT_R5G6B5:
+    case D3DFMT_X1R5G5B5:
+    case D3DFMT_A1R5G5B5:
+    case D3DFMT_A4R4G4B4:
+    case D3DFMT_X4R4G4B4:
+    case D3DFMT_A8R3G3B2:
+    case D3DFMT_A8P8:
+    case D3DFMT_A8L8:
+    case D3DFMT_L16:
+    case D3DFMT_V8U8:
+    case D3DFMT_L6V5U5:
+    case D3DFMT_R16F:
+    case D3DFMT_CxV8U8:
+      return { 1, 1, 2 };
+    case D3DFMT_R8G8B8:
+      return { 1, 1, 3 };
+    case D3DFMT_A8R8G8B8:
+    case D3DFMT_X8R8G8B8:
+    case D3DFMT_A8B8G8R8:
+    case D3DFMT_X8B8G8R8:
+    case D3DFMT_A2R10G10B10:
+    case D3DFMT_A2B10G10R10:
+    case D3DFMT_G16R16:
+    case D3DFMT_G16R16F:
+    case D3DFMT_R32F:
+    case D3DFMT_X8L8V8U8:
+    case D3DFMT_Q8W8V8U8:
+    case D3DFMT_V16U16:
+    case D3DFMT_A2W10V10U10:
+      return { 1, 1, 4 };
+    case D3DFMT_A16B16G16R16:
+    case D3DFMT_A16B16G16R16F:
+    case D3DFMT_Q16W16V16U16:
+    case D3DFMT_G32R32F:
+      return { 1, 1, 8 };
+    case D3DFMT_A32B32G32R32F:
+      return { 1, 1, 16 };
+    case D3DFMT_UYVY:
+    case D3DFMT_YUY2:
+    case D3DFMT_R8G8_B8G8:
+    case D3DFMT_G8R8_G8B8:
+      return { 2, 1, 4 };
+    case D3DFMT_DXT1:
+    case MAKEFOURCC('A', 'T', 'I', '1'):
+      return { 4, 4, 8 };
+    case D3DFMT_DXT2:
+    case D3DFMT_DXT3:
+    case D3DFMT_DXT4:
+    case D3DFMT_DXT5:
+    case MAKEFOURCC('A', 'T', 'I', '2'):
+      return { 4, 4, 16 };
+    default:
+      fatalError("The game has a managed texture of a format display-guard's presentation=flip does not know (%lu). Set "
+        "presentation=copy in display-guard.cfg.", static_cast<unsigned long>(format));
+  }
+}
+
+// One level of a texture, of one face of a cube texture, or a buffer: its bytes and what the game has locked of them.
+struct Part {
+  UINT width = 0;
+  UINT height = 1;
+  UINT depth = 1;
+  UINT rowBytes = 0;
+  UINT sliceBytes = 0;
+  UINT byteCount = 0;
+  std::unique_ptr<BYTE[]> bytes;
+  unsigned locks = 0;
+  // What to hand over at the last unlock.
+  D3DBOX written = {};
+  bool isWritten = false;
+  // What the game draws into with GDI, between GetDC and ReleaseDC.
+  IDirect3DSurface9* drawing = nullptr;
+};
+
+D3DBOX allOf(const Part& part) {
+  return { 0, 0, part.width, part.height, 0, part.depth };
+}
+
+class Contents final : public IUnknown {
+public:
+  explicit Contents(bool isOfBuffer) : isBuffer(isOfBuffer) {
+    (isBuffer ? bufferCount : textureCount)++;
+  }
+  ~Contents() {
+    for (const Part& part : parts) {
+      if (part.bytes != nullptr) {
+        copyBytes -= part.byteCount;
+      }
+    }
+    if (isUnbound) {
+      unboundBuffers--;
+    }
+    (isBuffer ? bufferCount : textureCount)--;
+  }
+  Contents(const Contents&) = delete;
+  Contents& operator=(const Contents&) = delete;
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** object) override {
+    *object = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return static_cast<ULONG>(InterlockedIncrement(&references));
+  }
+  // Direct3D calls the last one inside its own lock as the resource ends, so nothing here takes another or calls it.
+  ULONG STDMETHODCALLTYPE Release() override {
+    const LONG left = InterlockedDecrement(&references);
+    if (left == 0) {
+      delete this;
+    }
+    return static_cast<ULONG>(left);
+  }
+
+  const bool isBuffer;
+  D3DFORMAT format = D3DFMT_UNKNOWN;
+  PixelLayout layout = { 1, 1, 1 };
+  bool makesOwnLevels = false;
+  // Levels of the first face, then those of the next.
+  UINT levelCount = 1;
+  // None for a buffer the game only writes to, which it locks itself.
+  std::vector<Part> parts;
+  DWORD detail = 0;
+  // A buffer's contents wait until the game first binds it: some load a place's meshes into their buffers one lock at a
+  // time, thousands of them.
+  bool isUnbound = false;
+
+private:
+  LONG references = 1;
+};
+
+// The memory comes when the game first locks a part; many it never does.
+BYTE* bytesOf(Part& part) {
+  if (part.bytes == nullptr) {
+    part.bytes = std::make_unique<BYTE[]>(part.byteCount);
+    copyBytes += part.byteCount;
+  }
+  return part.bytes.get();
+}
+
+// Of a resource, for as long as this lives; none for one that is not managed.
+class HeldContents {
+public:
+  explicit HeldContents(IDirect3DResource9* resource) {
+    DWORD size = sizeof(contents);
+    if (resource == nullptr || isOwnCall || FAILED(resource->GetPrivateData(contentsKey, &contents, &size))) {
+      contents = nullptr;
+    }
+  }
+  ~HeldContents() {
+    if (contents != nullptr) {
+      contents->Release();
+    }
+  }
+  HeldContents(const HeldContents&) = delete;
+  HeldContents& operator=(const HeldContents&) = delete;
+  explicit operator bool() const {
+    return contents != nullptr;
+  }
+  Contents* operator->() const {
+    return contents;
+  }
+  Contents& operator*() const {
+    return *contents;
+  }
+
+private:
+  Contents* contents = nullptr;
+};
+
+void attach(IDirect3DResource9* resource, Contents* contents) {
+  requireResult(resource->SetPrivateData(contentsKey, contents, sizeof(IUnknown*), D3DSPD_IUNKNOWN), "SetPrivateData");
+  contents->Release();
+}
+
+HRESULT lockPart(Contents& contents, UINT index, const D3DBOX* box, DWORD flags, D3DLOCKED_BOX* locked) {
+  if (index >= contents.parts.size() || locked == nullptr) {
+    return D3DERR_INVALIDCALL;
+  }
+  Part& part = contents.parts[index];
+  const D3DBOX asked = box != nullptr ? *box : allOf(part);
+  if (part.drawing != nullptr || asked.Left >= asked.Right || asked.Top >= asked.Bottom || asked.Front >= asked.Back ||
+      asked.Right > part.width || asked.Bottom > part.height || asked.Back > part.depth) {
+    return D3DERR_INVALIDCALL;
+  }
+  const PixelLayout& layout = contents.layout;
+  locked->pBits = bytesOf(part) + static_cast<size_t>(asked.Front) * part.sliceBytes +
+    static_cast<size_t>(asked.Top / layout.blockHeight) * part.rowBytes + static_cast<size_t>(asked.Left / layout.blockWidth) * layout.blockBytes;
+  locked->RowPitch = static_cast<INT>(part.rowBytes);
+  locked->SlicePitch = static_cast<INT>(part.sliceBytes);
+  part.locks++;
+  if ((flags & (D3DLOCK_READONLY | D3DLOCK_NO_DIRTY_UPDATE)) == 0) {
+    const D3DBOX& before = part.written;
+    part.written = !part.isWritten ? asked : D3DBOX{ std::min(before.Left, asked.Left), std::min(before.Top, asked.Top),
+      std::max(before.Right, asked.Right), std::max(before.Bottom, asked.Bottom), std::min(before.Front, asked.Front),
+      std::max(before.Back, asked.Back) };
+    part.isWritten = true;
+  }
+  return D3D_OK;
+}
+
+// True when that was the last lock and the game has written something, which written then says.
+bool unlockPart(Contents& contents, UINT index, D3DBOX* written) {
+  if (index >= contents.parts.size() || contents.parts[index].locks == 0) {
+    return false;
+  }
+  Part& part = contents.parts[index];
+  part.locks--;
+  if (part.locks != 0 || !part.isWritten) {
+    return false;
+  }
+  *written = part.written;
+  part.isWritten = false;
+  return true;
+}
+
+// box is in whole blocks, and target the place of its first.
+void copyRows(const Contents& contents, const Part& part, const D3DBOX& box, const D3DLOCKED_BOX& target) {
+  const PixelLayout& layout = contents.layout;
+  const UINT firstRow = box.Top / layout.blockHeight;
+  const UINT rows = (box.Bottom + layout.blockHeight - 1) / layout.blockHeight - firstRow;
+  const size_t left = static_cast<size_t>(box.Left / layout.blockWidth) * layout.blockBytes;
+  const size_t width = static_cast<size_t>((box.Right + layout.blockWidth - 1) / layout.blockWidth) * layout.blockBytes - left;
+  for (UINT slice = 0; slice < box.Back - box.Front; slice++) {
+    const BYTE* source = part.bytes.get() + static_cast<size_t>(box.Front + slice) * part.sliceBytes +
+      static_cast<size_t>(firstRow) * part.rowBytes + left;
+    BYTE* destination = static_cast<BYTE*>(target.pBits) + static_cast<ptrdiff_t>(slice) * target.SlicePitch;
+    for (UINT row = 0; row < rows; row++) {
+      memcpy(destination, source, width);
+      source += part.rowBytes;
+      destination += target.RowPitch;
+    }
+  }
+  uploadCount++;
+  uploadedBytes += static_cast<long long>(width) * rows * (box.Back - box.Front);
+}
 
 typedef HRESULT (STDMETHODCALLTYPE* CreateTextureFunction)(IDirect3DDevice9*, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL,
   IDirect3DTexture9**, HANDLE*);
@@ -129,849 +336,836 @@ typedef HRESULT (STDMETHODCALLTYPE* CreateVertexBufferFunction)(IDirect3DDevice9
   IDirect3DVertexBuffer9**, HANDLE*);
 typedef HRESULT (STDMETHODCALLTYPE* CreateIndexBufferFunction)(IDirect3DDevice9*, UINT, DWORD, D3DFORMAT, D3DPOOL,
   IDirect3DIndexBuffer9**, HANDLE*);
-typedef HRESULT (STDMETHODCALLTYPE* GetTextureFunction)(IDirect3DDevice9*, DWORD, IDirect3DBaseTexture9**);
-typedef HRESULT (STDMETHODCALLTYPE* SetTextureFunction)(IDirect3DDevice9*, DWORD, IDirect3DBaseTexture9*);
-typedef HRESULT (STDMETHODCALLTYPE* DrawPrimitiveFunction)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
-typedef HRESULT (STDMETHODCALLTYPE* DrawIndexedPrimitiveFunction)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
-typedef HRESULT (STDMETHODCALLTYPE* DrawPrimitiveUPFunction)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, const void*, UINT);
-typedef HRESULT (STDMETHODCALLTYPE* DrawIndexedPrimitiveUPFunction)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT, UINT,
-  const void*, D3DFORMAT, const void*, UINT);
-typedef HRESULT (STDMETHODCALLTYPE* DrawRectPatchFunction)(IDirect3DDevice9*, UINT, const float*, const D3DRECTPATCH_INFO*);
-typedef HRESULT (STDMETHODCALLTYPE* DrawTriPatchFunction)(IDirect3DDevice9*, UINT, const float*, const D3DTRIPATCH_INFO*);
-typedef HRESULT (STDMETHODCALLTYPE* SetStreamSourceFunction)(IDirect3DDevice9*, UINT, IDirect3DVertexBuffer9*, UINT, UINT);
-typedef HRESULT (STDMETHODCALLTYPE* GetStreamSourceFunction)(IDirect3DDevice9*, UINT, IDirect3DVertexBuffer9**, UINT*, UINT*);
-typedef HRESULT (STDMETHODCALLTYPE* SetIndicesFunction)(IDirect3DDevice9*, IDirect3DIndexBuffer9*);
-typedef HRESULT (STDMETHODCALLTYPE* GetIndicesFunction)(IDirect3DDevice9*, IDirect3DIndexBuffer9**);
-typedef ULONG (STDMETHODCALLTYPE* ReleaseFunction)(IUnknown*);
-typedef DWORD (STDMETHODCALLTYPE* SetLODFunction)(IDirect3DBaseTexture9*, DWORD);
-typedef DWORD (STDMETHODCALLTYPE* GetLODFunction)(IDirect3DBaseTexture9*);
-typedef HRESULT (STDMETHODCALLTYPE* LockLevelFunction)(IDirect3DBaseTexture9*, UINT, void*, const void*, DWORD);
-typedef HRESULT (STDMETHODCALLTYPE* UnlockLevelFunction)(IDirect3DBaseTexture9*, UINT);
-typedef HRESULT (STDMETHODCALLTYPE* AddDirtyFunction)(IDirect3DBaseTexture9*, const void*);
-typedef HRESULT (STDMETHODCALLTYPE* LockCubeFunction)(IDirect3DCubeTexture9*, D3DCUBEMAP_FACES, UINT, D3DLOCKED_RECT*, const RECT*,
-  DWORD);
-typedef HRESULT (STDMETHODCALLTYPE* UnlockCubeFunction)(IDirect3DCubeTexture9*, D3DCUBEMAP_FACES, UINT);
-typedef HRESULT (STDMETHODCALLTYPE* AddDirtyCubeFunction)(IDirect3DCubeTexture9*, D3DCUBEMAP_FACES, const RECT*);
-typedef HRESULT (STDMETHODCALLTYPE* LockSurfaceFunction)(IDirect3DSurface9*, D3DLOCKED_RECT*, const RECT*, DWORD);
-typedef HRESULT (STDMETHODCALLTYPE* UnlockSurfaceFunction)(IDirect3DSurface9*);
-typedef HRESULT (STDMETHODCALLTYPE* GetSurfaceDCFunction)(IDirect3DSurface9*, HDC*);
-typedef HRESULT (STDMETHODCALLTYPE* ReleaseSurfaceDCFunction)(IDirect3DSurface9*, HDC);
-typedef HRESULT (STDMETHODCALLTYPE* LockVolumeFunction)(IDirect3DVolume9*, D3DLOCKED_BOX*, const D3DBOX*, DWORD);
-typedef HRESULT (STDMETHODCALLTYPE* UnlockVolumeFunction)(IDirect3DVolume9*);
-typedef HRESULT (STDMETHODCALLTYPE* LockBufferFunction)(IDirect3DResource9*, UINT, UINT, void**, DWORD);
-typedef HRESULT (STDMETHODCALLTYPE* UnlockBufferFunction)(IDirect3DResource9*);
-
 CreateTextureFunction originalCreateTexture = nullptr;
 CreateVolumeTextureFunction originalCreateVolumeTexture = nullptr;
 CreateCubeTextureFunction originalCreateCubeTexture = nullptr;
 CreateVertexBufferFunction originalCreateVertexBuffer = nullptr;
 CreateIndexBufferFunction originalCreateIndexBuffer = nullptr;
-GetTextureFunction originalGetTexture = nullptr;
-DrawPrimitiveFunction originalDrawPrimitive = nullptr;
-DrawIndexedPrimitiveFunction originalDrawIndexedPrimitive = nullptr;
-DrawPrimitiveUPFunction originalDrawPrimitiveUP = nullptr;
-DrawIndexedPrimitiveUPFunction originalDrawIndexedPrimitiveUP = nullptr;
-DrawRectPatchFunction originalDrawRectPatch = nullptr;
-DrawTriPatchFunction originalDrawTriPatch = nullptr;
-GetStreamSourceFunction originalGetStreamSource = nullptr;
-GetIndicesFunction originalGetIndices = nullptr;
-LockCubeFunction originalLockCube = nullptr;
-UnlockCubeFunction originalUnlockCube = nullptr;
-AddDirtyCubeFunction originalAddDirtyCube = nullptr;
-LockVolumeFunction originalLockVolume = nullptr;
-UnlockVolumeFunction originalUnlockVolume = nullptr;
 
-void requireResult(HRESULT result, const char* what) {
-  if (FAILED(result)) {
-    fatalError("Managed resources on Direct3D 9Ex: %s failed (0x%08lX)", what, static_cast<unsigned long>(result));
+// A texture in system memory, which is what Direct3D copies from to the graphics card. Those used last are kept: games load
+// many of the same shape. The device can end on a thread that has Direct3D's own lock, so its count of them is not under
+// passagesLock.
+struct Passage {
+  D3DFORMAT format;
+  UINT width;
+  UINT height;
+  UINT levels;
+  size_t weight;
+  IDirect3DTexture9* texture;
+};
+SRWLOCK passagesLock = SRWLOCK_INIT;
+std::list<Passage> passages;
+size_t passagesWeight = 0;
+std::atomic<IDirect3DDevice9*> passagesDevice = nullptr;
+std::atomic<ULONG> passageCount = 0;
+
+// The caller holds passagesLock. The count goes down first: the device must never seem to have a reference fewer of the
+// game's than it has.
+void dropLastPassage() {
+  const Passage last = passages.back();
+  passages.pop_back();
+  passagesWeight -= last.weight;
+  passageCount--;
+  last.texture->Release();
+}
+
+// A level smaller than a block can only be had as a level of a larger texture.
+UINT levelInPassage(const PixelLayout& layout, UINT width, UINT height) {
+  UINT level = 0;
+  while ((width << level) % layout.blockWidth != 0 || (height << level) % layout.blockHeight != 0) {
+    level++;
   }
+  return level;
 }
 
-// The functions down to updateWaiting are called with the lock held. Direct3D has a lock of its own, which it holds while it
-// destroys an object; nothing here is ever called from inside it, or the two locks could wait for each other.
-Pair* pairOfOwner(void* owner) {
-  const auto found = pairsByOwner.find(owner);
-  return found == pairsByOwner.end() ? nullptr : found->second.get();
-}
-
-void wait(Pair& pair) {
-  if (!pair.isWaiting) {
-    pair.isWaiting = true;
-    waiting.push_back(&pair);
-    InterlockedIncrement(&waitingCount);
-  }
-}
-
-void stopWaiting(Pair& pair) {
-  for (size_t index = 0; pair.isWaiting && index < waiting.size(); index++) {
-    if (waiting[index] == &pair) {
-      waiting[index] = waiting.back();
-      waiting.pop_back();
-      pair.isWaiting = false;
-      InterlockedDecrement(&waitingCount);
+// The caller holds passagesLock and releases the surface, which is of the size asked for.
+IDirect3DSurface9* passageFor(IDirect3DDevice9* device, const Contents& contents, const Part& part) {
+  const size_t objectWeight = 40 * 1024;
+  const size_t keptWeight = 4 * 1024 * 1024;
+  const UINT level = levelInPassage(contents.layout, part.width, part.height);
+  const UINT width = part.width << level;
+  const UINT height = part.height << level;
+  if (passagesDevice != device) {
+    while (!passages.empty()) {
+      dropLastPassage();
     }
+    passagesDevice = device;
   }
-}
-
-// After the game's last reference: only ours is left.
-void forget(Pair* pair) {
-  const OwnCalls own;
-  stopWaiting(*pair);
-  IDirect3DResource9* const owner = pair->owner;
-  IDirect3DResource9* const twin = pair->twin;
-  (isBuffer(*pair) ? totals.buffers : totals.textures)--;
-  pairsByTwin.erase(twin);
-  pairsByOwner.erase(owner);
-  // Where the device still has it bound it stays, as a managed one would, until something else is.
-  twin->Release();
-  owner->Release();
-}
-
-void keep(const Pair& made) {
-  const PairsLocked locked;
-  made.owner->AddRef();
-  Pair* const pair = (pairsByOwner[made.owner] = std::make_unique<Pair>(made)).get();
-  pairsByTwin[made.twin] = pair;
-  (isBuffer(made) ? totals.buffers : totals.textures)++;
-}
-
-HRESULT createBufferTwin(const Pair& pair, IDirect3DResource9** twin) {
-  const DWORD usage = pair.usage | D3DUSAGE_WRITEONLY | (pair.isDynamic ? D3DUSAGE_DYNAMIC : 0);
-  if (pair.type == D3DRTYPE_VERTEXBUFFER) {
-    return originalCreateVertexBuffer(pair.device, pair.bufferLength, usage, pair.vertexFormat, D3DPOOL_DEFAULT,
-      reinterpret_cast<IDirect3DVertexBuffer9**>(twin), nullptr);
-  }
-  return originalCreateIndexBuffer(pair.device, pair.bufferLength, usage, pair.format, D3DPOOL_DEFAULT,
-    reinterpret_cast<IDirect3DIndexBuffer9**>(twin), nullptr);
-}
-
-// A twin without the levels before pair.firstLevel; everything in the game's texture is due to be copied to it.
-IDirect3DResource9* createTextureTwin(const Pair& pair) {
-  if (pair.type == D3DRTYPE_TEXTURE) {
-    IDirect3DTexture9* const owner = static_cast<IDirect3DTexture9*>(pair.owner);
-    D3DSURFACE_DESC level = {};
-    IDirect3DTexture9* twin = nullptr;
-    requireResult(owner->GetLevelDesc(pair.firstLevel, &level), "GetLevelDesc");
-    requireResult(originalCreateTexture(pair.device, level.Width, level.Height, owner->GetLevelCount() - pair.firstLevel, pair.usage,
-      pair.format, D3DPOOL_DEFAULT, &twin, nullptr), "CreateTexture");
-    requireResult(owner->AddDirtyRect(nullptr), "AddDirtyRect");
-    return twin;
-  }
-  if (pair.type == D3DRTYPE_CUBETEXTURE) {
-    IDirect3DCubeTexture9* const owner = static_cast<IDirect3DCubeTexture9*>(pair.owner);
-    D3DSURFACE_DESC level = {};
-    IDirect3DCubeTexture9* twin = nullptr;
-    requireResult(owner->GetLevelDesc(pair.firstLevel, &level), "GetLevelDesc");
-    requireResult(originalCreateCubeTexture(pair.device, level.Width, owner->GetLevelCount() - pair.firstLevel, pair.usage, pair.format,
-      D3DPOOL_DEFAULT, &twin, nullptr), "CreateCubeTexture");
-    for (int face = D3DCUBEMAP_FACE_POSITIVE_X; face <= D3DCUBEMAP_FACE_NEGATIVE_Z; face++) {
-      requireResult(owner->AddDirtyRect(static_cast<D3DCUBEMAP_FACES>(face), nullptr), "AddDirtyRect");
-    }
-    return twin;
-  }
-  IDirect3DVolumeTexture9* const owner = static_cast<IDirect3DVolumeTexture9*>(pair.owner);
-  D3DVOLUME_DESC level = {};
-  IDirect3DVolumeTexture9* twin = nullptr;
-  requireResult(owner->GetLevelDesc(pair.firstLevel, &level), "GetLevelDesc");
-  requireResult(originalCreateVolumeTexture(pair.device, level.Width, level.Height, level.Depth, owner->GetLevelCount() - pair.firstLevel,
-    pair.usage, pair.format, D3DPOOL_DEFAULT, &twin, nullptr), "CreateVolumeTexture");
-  requireResult(owner->AddDirtyBox(nullptr), "AddDirtyBox");
-  return twin;
-}
-
-void replaceTwin(Pair& pair) {
-  const OwnCalls own;
-  IDirect3DResource9* twin = nullptr;
-  if (isBuffer(pair)) {
-    pair.isDynamic = true;
-    requireResult(createBufferTwin(pair, &twin), "A dynamic buffer");
+  const auto found = std::find_if(passages.begin(), passages.end(), [&](const Passage& passage) {
+    return passage.format == contents.format && passage.width == width && passage.height == height && passage.levels == level + 1;
+  });
+  if (found != passages.end()) {
+    passages.splice(passages.begin(), passages, found);
   } else {
-    twin = createTextureTwin(pair);
+    const size_t weight = objectWeight + (static_cast<size_t>(part.byteCount) << (2 * level));
+    while (!passages.empty() && passagesWeight + weight > keptWeight) {
+      dropLastPassage();
+    }
+    Passage passage = { contents.format, width, height, level + 1, weight, nullptr };
+    requireResult(originalCreateTexture(device, width, height, level + 1, 0, contents.format, D3DPOOL_SYSTEMMEM, &passage.texture, nullptr),
+      "A texture to pass contents through");
+    passages.push_front(passage);
+    passagesWeight += weight;
+    passageCount++;
   }
-  pairsByTwin.erase(pair.twin);
-  pair.twin->Release();
-  pair.twin = twin;
-  pairsByTwin[twin] = &pair;
-  pair.isReplacementDue = false;
-  wait(pair);
+  IDirect3DSurface9* surface = nullptr;
+  requireResult(passages.front().texture->GetSurfaceLevel(level, &surface), "GetSurfaceLevel");
+  return surface;
 }
 
-template <typename Buffer>
-void copyBuffer(const Pair& pair) {
-  void* source = nullptr;
-  void* target = nullptr;
-  requireResult(static_cast<Buffer*>(pair.owner)->Lock(0, 0, &source, D3DLOCK_READONLY), "Lock of the game's buffer");
-  requireResult(static_cast<Buffer*>(pair.twin)->Lock(0, 0, &target, pair.isDynamic ? D3DLOCK_DISCARD : 0), "Lock of a buffer's twin");
-  memcpy(target, source, pair.bufferLength);
-  static_cast<Buffer*>(pair.twin)->Unlock();
-  static_cast<Buffer*>(pair.owner)->Unlock();
+// box in whole blocks, or up to the edge of a level that ends inside one.
+D3DBOX blockAligned(const Contents& contents, const Part& part, const D3DBOX& box) {
+  const PixelLayout& layout = contents.layout;
+  D3DBOX aligned = box;
+  aligned.Left -= aligned.Left % layout.blockWidth;
+  aligned.Top -= aligned.Top % layout.blockHeight;
+  aligned.Right = std::min(part.width, (aligned.Right + layout.blockWidth - 1) / layout.blockWidth * layout.blockWidth);
+  aligned.Bottom = std::min(part.height, (aligned.Bottom + layout.blockHeight - 1) / layout.blockHeight * layout.blockHeight);
+  return aligned;
 }
 
-void update(Pair& pair) {
-  if (!isBuffer(pair)) {
-    requireResult(pair.device->UpdateTexture(static_cast<IDirect3DBaseTexture9*>(pair.owner),
-      static_cast<IDirect3DBaseTexture9*>(pair.twin)), "UpdateTexture");
-    totals.textureUpdates++;
-    return;
-  }
-  // A buffer the game keeps writing to is better off dynamic: filling it anew does not wait for the graphics card.
-  if (pair.wasBound && !pair.isDynamic) {
-    pair.isReplacementDue = true;
-    totals.bufferWaits++;
-  }
-  if (pair.type == D3DRTYPE_VERTEXBUFFER) {
-    copyBuffer<IDirect3DVertexBuffer9>(pair);
+void uploadSurface(IDirect3DDevice9* device, const Contents& contents, const Part& part, const D3DBOX& written, IDirect3DSurface9* target) {
+  const D3DBOX box = blockAligned(contents, part, written);
+  const bool isWhole = box.Left == 0 && box.Top == 0 && box.Right == part.width && box.Bottom == part.height;
+  const RECT rectangle = { static_cast<LONG>(box.Left), static_cast<LONG>(box.Top), static_cast<LONG>(box.Right), static_cast<LONG>(box.Bottom) };
+  const POINT corner = { rectangle.left, rectangle.top };
+  AcquireSRWLockExclusive(&passagesLock);
+  IDirect3DSurface9* const passage = passageFor(device, contents, part);
+  D3DLOCKED_RECT locked = {};
+  requireResult(passage->LockRect(&locked, isWhole ? nullptr : &rectangle, 0), "Lock of a passage");
+  copyRows(contents, part, box, { locked.Pitch, 0, locked.pBits });
+  passage->UnlockRect();
+  requireResult(device->UpdateSurface(passage, isWhole ? nullptr : &rectangle, target, isWhole ? nullptr : &corner), "UpdateSurface");
+  passage->Release();
+  ReleaseSRWLockExclusive(&passagesLock);
+}
+
+IDirect3DSurface9* surfaceOf(IDirect3DBaseTexture9* texture, const Contents& contents, UINT index) {
+  IDirect3DSurface9* surface = nullptr;
+  if (texture->GetType() == D3DRTYPE_CUBETEXTURE) {
+    requireResult(static_cast<IDirect3DCubeTexture9*>(texture)->GetCubeMapSurface(static_cast<D3DCUBEMAP_FACES>(index / contents.levelCount),
+      index % contents.levelCount, &surface), "GetCubeMapSurface");
   } else {
-    copyBuffer<IDirect3DIndexBuffer9>(pair);
+    requireResult(static_cast<IDirect3DTexture9*>(texture)->GetSurfaceLevel(index, &surface), "GetSurfaceLevel");
   }
-  totals.bufferUpdates++;
-  totals.bufferUpdateBytes += pair.bufferLength;
+  return surface;
 }
 
-// Before a draw, what the game has written goes to the graphics card; what it still has locked waits for its unlock.
-void updateWaiting() {
-  if (waitingCount == 0) {
-    return;
-  }
-  const PairsLocked locked;
-  const OwnCalls own;
-  size_t kept = 0;
-  for (Pair* const pair : waiting) {
-    if (pair->locks != 0) {
-      waiting[kept++] = pair;
-    } else {
-      pair->isWaiting = false;
-      update(*pair);
+// Direct3D fills volumes from a whole volume texture alone, and copies all of a new one.
+void uploadVolumes(IDirect3DDevice9* device, IDirect3DVolumeTexture9* texture, const Contents& contents) {
+  D3DVOLUME_DESC size = {};
+  IDirect3DVolumeTexture9* passage = nullptr;
+  requireResult(texture->GetLevelDesc(0, &size), "GetLevelDesc");
+  requireResult(originalCreateVolumeTexture(device, size.Width, size.Height, size.Depth, contents.levelCount, 0, contents.format,
+    D3DPOOL_SYSTEMMEM, &passage, nullptr), "A volume texture to pass contents through");
+  for (UINT index = 0; index < contents.levelCount; index++) {
+    const Part& part = contents.parts[index];
+    if (part.bytes != nullptr) {
+      D3DLOCKED_BOX locked = {};
+      requireResult(passage->LockBox(index, &locked, nullptr, 0), "Lock of a passage");
+      copyRows(contents, part, allOf(part), locked);
+      passage->UnlockBox(index);
     }
   }
-  waiting.resize(kept);
-  InterlockedExchange(&waitingCount, static_cast<LONG>(kept));
+  requireResult(device->UpdateTexture(passage, texture), "UpdateTexture");
+  passage->Release();
 }
 
-void noteLock(void* owner, bool isWriting) {
-  const PairsLocked locked;
-  if (Pair* const pair = pairOfOwner(owner)) {
-    pair->locks++;
-    pair->isWrittenTo = pair->isWrittenTo || isWriting;
-  }
-}
-
-void noteUnlock(void* owner) {
-  const PairsLocked locked;
-  Pair* const pair = pairOfOwner(owner);
-  if (pair != nullptr && pair->locks != 0 && --pair->locks == 0 && pair->isWrittenTo) {
-    pair->isWrittenTo = false;
-    wait(*pair);
-  }
-}
-
-void noteWritten(void* owner) {
-  const PairsLocked locked;
-  if (Pair* const pair = pairOfOwner(owner)) {
-    wait(*pair);
-  }
-}
-
-// The texture a surface or volume belongs to, for its address only; null for one of its own.
-template <typename Part>
-void* textureOf(Part* part) {
+void upload(IDirect3DBaseTexture9* texture, const Contents& contents, UINT index, const D3DBOX& written) {
   const OwnCalls own;
-  IDirect3DBaseTexture9* texture = nullptr;
-  if (FAILED(part->GetContainer(__uuidof(IDirect3DBaseTexture9), reinterpret_cast<void**>(&texture)))) {
-    return nullptr;
+  IDirect3DDevice9* device = nullptr;
+  requireResult(texture->GetDevice(&device), "GetDevice");
+  if (texture->GetType() == D3DRTYPE_VOLUMETEXTURE) {
+    uploadVolumes(device, static_cast<IDirect3DVolumeTexture9*>(texture), contents);
+  } else {
+    IDirect3DSurface9* const target = surfaceOf(texture, contents, index);
+    uploadSurface(device, contents, contents.parts[index], written, target);
+    target->Release();
+    if (contents.makesOwnLevels) {
+      texture->GenerateMipSubLevels();
+    }
   }
-  texture->Release();
-  return texture;
+  device->Release();
 }
 
-// Direct3D makes the smaller levels of an AUTOGENMIPMAP texture itself, and the game sees the first alone.
-UINT ownerLevels(UINT levels, DWORD usage) {
-  return (usage & D3DUSAGE_AUTOGENMIPMAP) != 0 ? 1 : levels;
+HRESULT unlockTexture(IDirect3DBaseTexture9* texture, Contents& contents, UINT index) {
+  D3DBOX written = {};
+  if (unlockPart(contents, index, &written)) {
+    upload(texture, contents, index, written);
+  }
+  return D3D_OK;
 }
 
-// The twin comes first: a format the graphics card does not have fails here as it would for a managed texture.
-template <typename Texture, typename Create>
-HRESULT createTexturePair(IDirect3DDevice9* device, D3DRESOURCETYPE type, DWORD usage, D3DFORMAT format, UINT levels, Texture** texture,
-    const Create& create) {
-  Texture* twin = nullptr;
-  HRESULT result = create(levels, usage, D3DPOOL_DEFAULT, &twin);
-  if (FAILED(result)) {
-    return result;
+// What the game wrote under D3DLOCK_NO_DIRTY_UPDATE it announces itself, for all levels at once.
+HRESULT uploadAnnounced(IDirect3DBaseTexture9* texture, Contents& contents, UINT first) {
+  for (UINT index = first; index < first + contents.levelCount; index++) {
+    Part& part = contents.parts[index];
+    if (part.locks != 0) {
+      part.written = allOf(part);
+      part.isWritten = true;
+    } else if (part.bytes != nullptr) {
+      upload(texture, contents, index, allOf(part));
+    }
   }
-  const DWORD ownerUsage = 0;
-  result = create(ownerLevels(levels, usage), ownerUsage, D3DPOOL_SYSTEMMEM, texture);
-  if (FAILED(result)) {
-    twin->Release();
-    return result;
+  return D3D_OK;
+}
+
+Contents* textureContents(D3DFORMAT format, DWORD usage, UINT levels, UINT faces, UINT width, UINT height, UINT depth) {
+  const UINT rowAlignment = 4;
+  Contents* const contents = new Contents(false);
+  contents->format = format;
+  contents->layout = layoutOf(format);
+  contents->makesOwnLevels = (usage & D3DUSAGE_AUTOGENMIPMAP) != 0;
+  contents->levelCount = levels;
+  contents->parts.resize(static_cast<size_t>(levels) * faces);
+  const PixelLayout& layout = contents->layout;
+  for (UINT index = 0; index < contents->parts.size(); index++) {
+    const UINT level = index % levels;
+    Part& part = contents->parts[index];
+    part.width = std::max(1u, width >> level);
+    part.height = std::max(1u, height >> level);
+    part.depth = std::max(1u, depth >> level);
+    const UINT rowBytes = (part.width + layout.blockWidth - 1) / layout.blockWidth * layout.blockBytes;
+    part.rowBytes = (rowBytes + rowAlignment - 1) / rowAlignment * rowAlignment;
+    part.sliceBytes = part.rowBytes * ((part.height + layout.blockHeight - 1) / layout.blockHeight);
+    part.byteCount = part.sliceBytes * part.depth;
   }
-  Pair pair;
-  pair.owner = *texture;
-  pair.twin = twin;
-  pair.device = device;
-  pair.type = type;
-  pair.usage = usage;
-  pair.format = format;
-  keep(pair);
-  return result;
+  return contents;
 }
 
 HRESULT STDMETHODCALLTYPE createTextureDetour(IDirect3DDevice9* device, UINT width, UINT height, UINT levels, DWORD usage,
     D3DFORMAT format, D3DPOOL pool, IDirect3DTexture9** texture, HANDLE* sharedHandle) {
-  if (pool != D3DPOOL_MANAGED || texture == nullptr) {
+  if (pool != D3DPOOL_MANAGED) {
     return originalCreateTexture(device, width, height, levels, usage, format, pool, texture, sharedHandle);
   }
-  return createTexturePair(device, D3DRTYPE_TEXTURE, usage, format, levels, texture,
-    [&](UINT ownLevels, DWORD ownUsage, D3DPOOL ownPool, IDirect3DTexture9** made) {
-      return originalCreateTexture(device, width, height, ownLevels, ownUsage, format, ownPool, made, nullptr);
-    });
+  const HRESULT result = originalCreateTexture(device, width, height, levels, usage, format, D3DPOOL_DEFAULT, texture, nullptr);
+  if (SUCCEEDED(result)) {
+    attach(*texture, textureContents(format, usage, (*texture)->GetLevelCount(), 1, width, height, 1));
+  }
+  return result;
 }
 
 HRESULT STDMETHODCALLTYPE createCubeTextureDetour(IDirect3DDevice9* device, UINT edge, UINT levels, DWORD usage, D3DFORMAT format,
     D3DPOOL pool, IDirect3DCubeTexture9** texture, HANDLE* sharedHandle) {
-  if (pool != D3DPOOL_MANAGED || texture == nullptr) {
+  if (pool != D3DPOOL_MANAGED) {
     return originalCreateCubeTexture(device, edge, levels, usage, format, pool, texture, sharedHandle);
   }
-  return createTexturePair(device, D3DRTYPE_CUBETEXTURE, usage, format, levels, texture,
-    [&](UINT ownLevels, DWORD ownUsage, D3DPOOL ownPool, IDirect3DCubeTexture9** made) {
-      return originalCreateCubeTexture(device, edge, ownLevels, ownUsage, format, ownPool, made, nullptr);
-    });
+  const HRESULT result = originalCreateCubeTexture(device, edge, levels, usage, format, D3DPOOL_DEFAULT, texture, nullptr);
+  if (SUCCEEDED(result)) {
+    attach(*texture, textureContents(format, usage, (*texture)->GetLevelCount(), cubeFaces, edge, edge, 1));
+  }
+  return result;
 }
 
 HRESULT STDMETHODCALLTYPE createVolumeTextureDetour(IDirect3DDevice9* device, UINT width, UINT height, UINT depth, UINT levels,
     DWORD usage, D3DFORMAT format, D3DPOOL pool, IDirect3DVolumeTexture9** texture, HANDLE* sharedHandle) {
-  if (pool != D3DPOOL_MANAGED || texture == nullptr) {
+  if (pool != D3DPOOL_MANAGED) {
     return originalCreateVolumeTexture(device, width, height, depth, levels, usage, format, pool, texture, sharedHandle);
   }
-  return createTexturePair(device, D3DRTYPE_VOLUMETEXTURE, usage, format, levels, texture,
-    [&](UINT ownLevels, DWORD ownUsage, D3DPOOL ownPool, IDirect3DVolumeTexture9** made) {
-      return originalCreateVolumeTexture(device, width, height, depth, ownLevels, ownUsage, format, ownPool, made, nullptr);
-    });
+  const HRESULT result = originalCreateVolumeTexture(device, width, height, depth, levels, usage, format, D3DPOOL_DEFAULT, texture, nullptr);
+  if (SUCCEEDED(result)) {
+    attach(*texture, textureContents(format, usage, (*texture)->GetLevelCount(), 1, width, height, depth));
+  }
+  return result;
 }
 
-HRESULT finishBufferPair(Pair& pair) {
-  const HRESULT result = createBufferTwin(pair, &pair.twin);
-  if (FAILED(result)) {
-    pair.owner->Release();
-    return result;
+void attachBufferContents(IDirect3DResource9* buffer, UINT length, DWORD usage) {
+  Contents* const contents = new Contents(true);
+  if ((usage & D3DUSAGE_WRITEONLY) == 0) {
+    contents->parts.resize(1);
+    Part& part = contents->parts[0];
+    part.width = part.rowBytes = part.sliceBytes = part.byteCount = length;
+    contents->isUnbound = true;
+    unboundBuffers++;
   }
-  keep(pair);
-  return result;
+  attach(buffer, contents);
 }
 
 HRESULT STDMETHODCALLTYPE createVertexBufferDetour(IDirect3DDevice9* device, UINT length, DWORD usage, DWORD vertexFormat, D3DPOOL pool,
     IDirect3DVertexBuffer9** buffer, HANDLE* sharedHandle) {
-  if (pool != D3DPOOL_MANAGED || buffer == nullptr) {
+  if (pool != D3DPOOL_MANAGED) {
     return originalCreateVertexBuffer(device, length, usage, vertexFormat, pool, buffer, sharedHandle);
   }
-  const DWORD ownerUsage = usage & D3DUSAGE_SOFTWAREPROCESSING;
-  const HRESULT result = originalCreateVertexBuffer(device, length, ownerUsage, vertexFormat, D3DPOOL_SYSTEMMEM, buffer, nullptr);
-  if (FAILED(result)) {
-    return result;
+  const HRESULT result = originalCreateVertexBuffer(device, length, usage | D3DUSAGE_WRITEONLY, vertexFormat, D3DPOOL_DEFAULT, buffer, nullptr);
+  if (SUCCEEDED(result)) {
+    attachBufferContents(*buffer, length, usage);
   }
-  Pair pair;
-  pair.owner = *buffer;
-  pair.device = device;
-  pair.type = D3DRTYPE_VERTEXBUFFER;
-  pair.usage = usage;
-  pair.bufferLength = length;
-  pair.vertexFormat = vertexFormat;
-  return finishBufferPair(pair);
+  return result;
 }
 
 HRESULT STDMETHODCALLTYPE createIndexBufferDetour(IDirect3DDevice9* device, UINT length, DWORD usage, D3DFORMAT format, D3DPOOL pool,
     IDirect3DIndexBuffer9** buffer, HANDLE* sharedHandle) {
-  if (pool != D3DPOOL_MANAGED || buffer == nullptr) {
+  if (pool != D3DPOOL_MANAGED) {
     return originalCreateIndexBuffer(device, length, usage, format, pool, buffer, sharedHandle);
   }
-  const DWORD ownerUsage = usage & D3DUSAGE_SOFTWAREPROCESSING;
-  const HRESULT result = originalCreateIndexBuffer(device, length, ownerUsage, format, D3DPOOL_SYSTEMMEM, buffer, nullptr);
-  if (FAILED(result)) {
-    return result;
-  }
-  Pair pair;
-  pair.owner = *buffer;
-  pair.device = device;
-  pair.type = D3DRTYPE_INDEXBUFFER;
-  pair.usage = usage;
-  pair.bufferLength = length;
-  pair.format = format;
-  return finishBufferPair(pair);
-}
-
-// The twin of what the game binds, or the object itself when it has none.
-template <typename Resource>
-Resource* toBind(Resource* resource) {
-  if (resource == nullptr) {
-    return nullptr;
-  }
-  const PairsLocked locked;
-  Pair* const pair = pairOfOwner(resource);
-  if (pair == nullptr) {
-    return resource;
-  }
-  if (pair->isReplacementDue) {
-    replaceTwin(*pair);
-  }
-  pair->wasBound = true;
-  return static_cast<Resource*>(pair->twin);
-}
-
-// What the game bound, in place of the twin the device gives; the reference moves over with it.
-template <typename Resource>
-void giveOwner(Resource** resource) {
-  if (resource == nullptr || *resource == nullptr) {
-    return;
-  }
-  Resource* owner = nullptr;
-  {
-    const PairsLocked locked;
-    const auto found = pairsByTwin.find(*resource);
-    if (found == pairsByTwin.end()) {
-      return;
-    }
-    owner = static_cast<Resource*>(found->second->owner);
-    owner->AddRef();
-  }
-  (*resource)->Release();
-  *resource = owner;
-}
-
-// With the device's lock and without it.
-template <bool isLocking>
-struct BindDetours {
-  static inline SetTextureFunction originalSetTexture = nullptr;
-  static inline SetStreamSourceFunction originalSetStreamSource = nullptr;
-  static inline SetIndicesFunction originalSetIndices = nullptr;
-
-  static HRESULT STDMETHODCALLTYPE setTexture(IDirect3DDevice9* device, DWORD stage, IDirect3DBaseTexture9* texture) {
-    const HookedCall call;
-    return originalSetTexture(device, stage, call.isTheGames() ? toBind(texture) : texture);
-  }
-
-  static HRESULT STDMETHODCALLTYPE setStreamSource(IDirect3DDevice9* device, UINT stream, IDirect3DVertexBuffer9* buffer, UINT offset,
-      UINT stride) {
-    const HookedCall call;
-    return originalSetStreamSource(device, stream, call.isTheGames() ? toBind(buffer) : buffer, offset, stride);
-  }
-
-  static HRESULT STDMETHODCALLTYPE setIndices(IDirect3DDevice9* device, IDirect3DIndexBuffer9* buffer) {
-    const HookedCall call;
-    return originalSetIndices(device, call.isTheGames() ? toBind(buffer) : buffer);
-  }
-
-  static void install(IDirect3DDevice9* device) {
-    const char* const names[] = { isLocking ? "IDirect3DDevice9::SetTexture (locking)" : "IDirect3DDevice9::SetTexture",
-      isLocking ? "IDirect3DDevice9::SetStreamSource (locking)" : "IDirect3DDevice9::SetStreamSource",
-      isLocking ? "IDirect3DDevice9::SetIndices (locking)" : "IDirect3DDevice9::SetIndices" };
-    hookMethod(names[0], device, deviceSetTextureSlot, &setTexture, &originalSetTexture);
-    hookMethod(names[1], device, deviceSetStreamSourceSlot, &setStreamSource, &originalSetStreamSource);
-    hookMethod(names[2], device, deviceSetIndicesSlot, &setIndices, &originalSetIndices);
-  }
-};
-
-HRESULT STDMETHODCALLTYPE getTextureDetour(IDirect3DDevice9* device, DWORD stage, IDirect3DBaseTexture9** texture) {
-  const HRESULT result = originalGetTexture(device, stage, texture);
+  const HRESULT result = originalCreateIndexBuffer(device, length, usage | D3DUSAGE_WRITEONLY, format, D3DPOOL_DEFAULT, buffer, nullptr);
   if (SUCCEEDED(result)) {
-    giveOwner(texture);
+    attachBufferContents(*buffer, length, usage);
   }
   return result;
 }
 
-HRESULT STDMETHODCALLTYPE getStreamSourceDetour(IDirect3DDevice9* device, UINT stream, IDirect3DVertexBuffer9** buffer, UINT* offset,
-    UINT* stride) {
-  const HRESULT result = originalGetStreamSource(device, stream, buffer, offset, stride);
-  if (SUCCEEDED(result)) {
-    giveOwner(buffer);
+HRESULT lockRectangle(Contents& contents, UINT index, D3DLOCKED_RECT* locked, const RECT* rectangle, DWORD flags) {
+  if (locked == nullptr) {
+    return D3DERR_INVALIDCALL;
   }
+  D3DBOX box = {};
+  if (rectangle != nullptr) {
+    box = { static_cast<UINT>(rectangle->left), static_cast<UINT>(rectangle->top), static_cast<UINT>(rectangle->right),
+      static_cast<UINT>(rectangle->bottom), 0, 1 };
+  }
+  D3DLOCKED_BOX place = {};
+  const HRESULT result = lockPart(contents, index, rectangle != nullptr ? &box : nullptr, flags, &place);
+  *locked = { place.RowPitch, place.pBits };
   return result;
 }
 
-HRESULT STDMETHODCALLTYPE getIndicesDetour(IDirect3DDevice9* device, IDirect3DIndexBuffer9** buffer) {
-  const HRESULT result = originalGetIndices(device, buffer);
-  if (SUCCEEDED(result)) {
-    giveOwner(buffer);
-  }
-  return result;
-}
-
-HRESULT STDMETHODCALLTYPE drawPrimitiveDetour(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT start, UINT count) {
-  updateWaiting();
-  return originalDrawPrimitive(device, type, start, count);
-}
-
-HRESULT STDMETHODCALLTYPE drawIndexedPrimitiveDetour(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base, UINT least,
-    UINT vertexCount, UINT start, UINT count) {
-  updateWaiting();
-  return originalDrawIndexedPrimitive(device, type, base, least, vertexCount, start, count);
-}
-
-HRESULT STDMETHODCALLTYPE drawPrimitiveUPDetour(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT count, const void* vertices,
-    UINT stride) {
-  updateWaiting();
-  return originalDrawPrimitiveUP(device, type, count, vertices, stride);
-}
-
-HRESULT STDMETHODCALLTYPE drawIndexedPrimitiveUPDetour(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT least, UINT vertexCount,
-    UINT count, const void* indices, D3DFORMAT format, const void* vertices, UINT stride) {
-  updateWaiting();
-  return originalDrawIndexedPrimitiveUP(device, type, least, vertexCount, count, indices, format, vertices, stride);
-}
-
-HRESULT STDMETHODCALLTYPE drawRectPatchDetour(IDirect3DDevice9* device, UINT handle, const float* segments,
-    const D3DRECTPATCH_INFO* patch) {
-  updateWaiting();
-  return originalDrawRectPatch(device, handle, segments, patch);
-}
-
-HRESULT STDMETHODCALLTYPE drawTriPatchDetour(IDirect3DDevice9* device, UINT handle, const float* segments,
-    const D3DTRIPATCH_INFO* patch) {
-  updateWaiting();
-  return originalDrawTriPatch(device, handle, segments, patch);
-}
-
-HRESULT STDMETHODCALLTYPE lockCubeDetour(IDirect3DCubeTexture9* texture, D3DCUBEMAP_FACES face, UINT level, D3DLOCKED_RECT* locked,
-    const RECT* part, DWORD flags) {
-  const HookedCall call;
-  const HRESULT result = originalLockCube(texture, face, level, locked, part, flags);
-  if (SUCCEEDED(result) && call.isTheGames()) {
-    noteLock(texture, (flags & D3DLOCK_READONLY) == 0);
-  }
-  return result;
-}
-
-HRESULT STDMETHODCALLTYPE unlockCubeDetour(IDirect3DCubeTexture9* texture, D3DCUBEMAP_FACES face, UINT level) {
-  const HookedCall call;
-  const HRESULT result = originalUnlockCube(texture, face, level);
-  if (SUCCEEDED(result) && call.isTheGames()) {
-    noteUnlock(texture);
-  }
-  return result;
-}
-
-HRESULT STDMETHODCALLTYPE addDirtyCubeDetour(IDirect3DCubeTexture9* texture, D3DCUBEMAP_FACES face, const RECT* part) {
-  const HookedCall call;
-  const HRESULT result = originalAddDirtyCube(texture, face, part);
-  if (SUCCEEDED(result) && call.isTheGames()) {
-    noteWritten(texture);
-  }
-  return result;
-}
-
-HRESULT STDMETHODCALLTYPE lockVolumeDetour(IDirect3DVolume9* volume, D3DLOCKED_BOX* locked, const D3DBOX* part, DWORD flags) {
-  const HookedCall call;
-  const HRESULT result = originalLockVolume(volume, locked, part, flags);
-  if (SUCCEEDED(result) && call.isTheGames()) {
-    noteLock(textureOf(volume), (flags & D3DLOCK_READONLY) == 0);
-  }
-  return result;
-}
-
-HRESULT STDMETHODCALLTYPE unlockVolumeDetour(IDirect3DVolume9* volume) {
-  const HookedCall call;
-  const HRESULT result = originalUnlockVolume(volume);
-  if (SUCCEEDED(result) && call.isTheGames()) {
-    noteUnlock(textureOf(volume));
-  }
-  return result;
-}
-
-// Classes that have the same method each have their own code for it, or share it; then the first detour serves all of them,
-// as each only looks at the object it is called on.
-template <D3DRESOURCETYPE kind>
-struct ReleaseDetour {
-  static inline ReleaseFunction originalRelease = nullptr;
-
-  static ULONG STDMETHODCALLTYPE release(IUnknown* object) {
-    const ULONG left = originalRelease(object);
-    return isOwnCall || left == 0 ? left : leftToTheGame(object, left);
-  }
-
-  // A texture's surfaces and volumes count their references on the texture.
-  static ULONG STDMETHODCALLTYPE releasePart(IUnknown* part) {
-    if (isOwnCall) {
-      return originalRelease(part);
-    }
-    void* const texture = kind == D3DRTYPE_VOLUME ? textureOf(static_cast<IDirect3DVolume9*>(part)) : textureOf(static_cast<IDirect3DSurface9*>(part));
-    const ULONG left = originalRelease(part);
-    return texture == nullptr || left == 0 ? left : leftToTheGame(texture, left);
-  }
-
-private:
-  static ULONG leftToTheGame(void* owner, ULONG left) {
-    const PairsLocked locked;
-    Pair* const pair = pairOfOwner(owner);
-    if (pair == nullptr) {
-      return left;
-    }
-    if (left == 1) {
-      forget(pair);
-    }
-    return left - 1;
-  }
-};
-
-template <D3DRESOURCETYPE kind>
-struct DetailDetours {
+// Each kind of texture has its own code for these, but the last of the kinds may share another's; then that one's detour
+// serves both.
+template <typename Texture, typename Description>
+struct TextureDetours {
+  typedef HRESULT (STDMETHODCALLTYPE* DescribeFunction)(Texture*, UINT, Description*);
+  typedef DWORD (STDMETHODCALLTYPE* SetLODFunction)(Texture*, DWORD);
+  typedef DWORD (STDMETHODCALLTYPE* GetLODFunction)(Texture*);
+  static inline DescribeFunction originalDescribe = nullptr;
   static inline SetLODFunction originalSetLOD = nullptr;
   static inline GetLODFunction originalGetLOD = nullptr;
 
-  static DWORD STDMETHODCALLTYPE setLOD(IDirect3DBaseTexture9* texture, DWORD level) {
-    const PairsLocked locked;
-    Pair* const pair = pairOfOwner(texture);
-    if (pair == nullptr) {
+  static HRESULT STDMETHODCALLTYPE describe(Texture* texture, UINT level, Description* description) {
+    const HRESULT result = originalDescribe(texture, level, description);
+    if (SUCCEEDED(result) && HeldContents(texture)) {
+      description->Pool = D3DPOOL_MANAGED;
+    }
+    return result;
+  }
+
+  // It leaves the larger levels of a managed texture off the graphics card to save its memory; here they stay on it.
+  static DWORD STDMETHODCALLTYPE setLOD(Texture* texture, DWORD level) {
+    const HeldContents contents(texture);
+    if (!contents) {
       return originalSetLOD(texture, level);
     }
-    const DWORD before = pair->firstLevel;
-    const DWORD last = texture->GetLevelCount() - 1;
-    pair->firstLevel = level < last ? level : last;
-    pair->isReplacementDue = pair->isReplacementDue || pair->firstLevel != before;
+    static std::atomic<bool> isLogged = false;
+    if (level != 0 && !isLogged.exchange(true)) {
+      writeLogLine("WARN", "textureDetailKept level=%lu levels=%u", level, contents->levelCount);
+    }
+    const DWORD before = contents->detail;
+    contents->detail = std::min<DWORD>(level, contents->levelCount - 1);
     return before;
   }
 
-  static DWORD STDMETHODCALLTYPE getLOD(IDirect3DBaseTexture9* texture) {
-    const PairsLocked locked;
-    const Pair* const pair = pairOfOwner(texture);
-    return pair == nullptr ? originalGetLOD(texture) : pair->firstLevel;
+  static DWORD STDMETHODCALLTYPE getLOD(Texture* texture) {
+    const HeldContents contents(texture);
+    return contents ? contents->detail : originalGetLOD(texture);
   }
 
-  static void install(IDirect3DBaseTexture9* texture, const char* setName, const char* getName) {
-    hookMethod(setName, texture, textureSetLODSlot, &setLOD, &originalSetLOD);
-    hookMethod(getName, texture, textureGetLODSlot, &getLOD, &originalGetLOD);
-  }
-};
-
-template <D3DRESOURCETYPE kind>
-struct LevelDetours {
-  static inline LockLevelFunction originalLock = nullptr;
-  static inline UnlockLevelFunction originalUnlock = nullptr;
-  static inline AddDirtyFunction originalAddDirty = nullptr;
-
-  static HRESULT STDMETHODCALLTYPE lock(IDirect3DBaseTexture9* texture, UINT level, void* locked, const void* part, DWORD flags) {
-    const HookedCall call;
-    const HRESULT result = originalLock(texture, level, locked, part, flags);
-    if (SUCCEEDED(result) && call.isTheGames()) {
-      noteLock(texture, (flags & D3DLOCK_READONLY) == 0);
-    }
-    return result;
-  }
-
-  static HRESULT STDMETHODCALLTYPE unlock(IDirect3DBaseTexture9* texture, UINT level) {
-    const HookedCall call;
-    const HRESULT result = originalUnlock(texture, level);
-    if (SUCCEEDED(result) && call.isTheGames()) {
-      noteUnlock(texture);
-    }
-    return result;
-  }
-
-  static HRESULT STDMETHODCALLTYPE addDirty(IDirect3DBaseTexture9* texture, const void* part) {
-    const HookedCall call;
-    const HRESULT result = originalAddDirty(texture, part);
-    if (SUCCEEDED(result) && call.isTheGames()) {
-      noteWritten(texture);
-    }
-    return result;
-  }
-
-  static void install(IDirect3DBaseTexture9* texture, const char* lockName, const char* unlockName, const char* addDirtyName) {
-    hookMethod(lockName, texture, textureLockSlot, &lock, &originalLock);
-    hookMethod(unlockName, texture, textureUnlockSlot, &unlock, &originalUnlock);
-    hookMethod(addDirtyName, texture, textureAddDirtySlot, &addDirty, &originalAddDirty);
+  static void install(Texture* texture, const char* describeName, const char* setLODName, const char* getLODName) {
+    hookMethod(describeName, texture, textureGetLevelDescriptionSlot, &describe, &originalDescribe);
+    hookMethod(setLODName, texture, textureSetLODSlot, &setLOD, &originalSetLOD);
+    hookMethod(getLODName, texture, textureGetLODSlot, &getLOD, &originalGetLOD);
   }
 };
 
-// The surfaces of a flat texture and those of a cube texture.
-template <D3DRESOURCETYPE kind>
+typedef HRESULT (STDMETHODCALLTYPE* LockFlatFunction)(IDirect3DTexture9*, UINT, D3DLOCKED_RECT*, const RECT*, DWORD);
+typedef HRESULT (STDMETHODCALLTYPE* UnlockFlatFunction)(IDirect3DTexture9*, UINT);
+typedef HRESULT (STDMETHODCALLTYPE* AddDirtyFlatFunction)(IDirect3DTexture9*, const RECT*);
+typedef HRESULT (STDMETHODCALLTYPE* LockCubeFunction)(IDirect3DCubeTexture9*, D3DCUBEMAP_FACES, UINT, D3DLOCKED_RECT*, const RECT*, DWORD);
+typedef HRESULT (STDMETHODCALLTYPE* UnlockCubeFunction)(IDirect3DCubeTexture9*, D3DCUBEMAP_FACES, UINT);
+typedef HRESULT (STDMETHODCALLTYPE* AddDirtyCubeFunction)(IDirect3DCubeTexture9*, D3DCUBEMAP_FACES, const RECT*);
+typedef HRESULT (STDMETHODCALLTYPE* LockVolumesFunction)(IDirect3DVolumeTexture9*, UINT, D3DLOCKED_BOX*, const D3DBOX*, DWORD);
+typedef HRESULT (STDMETHODCALLTYPE* UnlockVolumesFunction)(IDirect3DVolumeTexture9*, UINT);
+typedef HRESULT (STDMETHODCALLTYPE* AddDirtyVolumesFunction)(IDirect3DVolumeTexture9*, const D3DBOX*);
+LockFlatFunction originalLockFlat = nullptr;
+UnlockFlatFunction originalUnlockFlat = nullptr;
+AddDirtyFlatFunction originalAddDirtyFlat = nullptr;
+LockCubeFunction originalLockCube = nullptr;
+UnlockCubeFunction originalUnlockCube = nullptr;
+AddDirtyCubeFunction originalAddDirtyCube = nullptr;
+LockVolumesFunction originalLockVolumes = nullptr;
+UnlockVolumesFunction originalUnlockVolumes = nullptr;
+AddDirtyVolumesFunction originalAddDirtyVolumes = nullptr;
+
+HRESULT STDMETHODCALLTYPE lockFlatDetour(IDirect3DTexture9* texture, UINT level, D3DLOCKED_RECT* locked, const RECT* rectangle, DWORD flags) {
+  const HeldContents contents(texture);
+  return contents ? lockRectangle(*contents, level, locked, rectangle, flags) : originalLockFlat(texture, level, locked, rectangle, flags);
+}
+
+HRESULT STDMETHODCALLTYPE unlockFlatDetour(IDirect3DTexture9* texture, UINT level) {
+  const HeldContents contents(texture);
+  return contents ? unlockTexture(texture, *contents, level) : originalUnlockFlat(texture, level);
+}
+
+HRESULT STDMETHODCALLTYPE addDirtyFlatDetour(IDirect3DTexture9* texture, const RECT* rectangle) {
+  const HeldContents contents(texture);
+  return contents ? uploadAnnounced(texture, *contents, 0) : originalAddDirtyFlat(texture, rectangle);
+}
+
+HRESULT STDMETHODCALLTYPE lockCubeDetour(IDirect3DCubeTexture9* texture, D3DCUBEMAP_FACES face, UINT level, D3DLOCKED_RECT* locked,
+    const RECT* rectangle, DWORD flags) {
+  const HeldContents contents(texture);
+  if (!contents) {
+    return originalLockCube(texture, face, level, locked, rectangle, flags);
+  }
+  return level >= contents->levelCount ? D3DERR_INVALIDCALL : lockRectangle(*contents, static_cast<UINT>(face) * contents->levelCount + level,
+    locked, rectangle, flags);
+}
+
+HRESULT STDMETHODCALLTYPE unlockCubeDetour(IDirect3DCubeTexture9* texture, D3DCUBEMAP_FACES face, UINT level) {
+  const HeldContents contents(texture);
+  if (!contents) {
+    return originalUnlockCube(texture, face, level);
+  }
+  return level >= contents->levelCount ? D3DERR_INVALIDCALL
+    : unlockTexture(texture, *contents, static_cast<UINT>(face) * contents->levelCount + level);
+}
+
+HRESULT STDMETHODCALLTYPE addDirtyCubeDetour(IDirect3DCubeTexture9* texture, D3DCUBEMAP_FACES face, const RECT* rectangle) {
+  const HeldContents contents(texture);
+  if (!contents) {
+    return originalAddDirtyCube(texture, face, rectangle);
+  }
+  return static_cast<UINT>(face) >= cubeFaces ? D3DERR_INVALIDCALL
+    : uploadAnnounced(texture, *contents, static_cast<UINT>(face) * contents->levelCount);
+}
+
+HRESULT STDMETHODCALLTYPE lockVolumesDetour(IDirect3DVolumeTexture9* texture, UINT level, D3DLOCKED_BOX* locked, const D3DBOX* box, DWORD flags) {
+  const HeldContents contents(texture);
+  return contents ? lockPart(*contents, level, box, flags, locked) : originalLockVolumes(texture, level, locked, box, flags);
+}
+
+HRESULT STDMETHODCALLTYPE unlockVolumesDetour(IDirect3DVolumeTexture9* texture, UINT level) {
+  const HeldContents contents(texture);
+  return contents ? unlockTexture(texture, *contents, level) : originalUnlockVolumes(texture, level);
+}
+
+HRESULT STDMETHODCALLTYPE addDirtyVolumesDetour(IDirect3DVolumeTexture9* texture, const D3DBOX* box) {
+  const HeldContents contents(texture);
+  return contents ? uploadAnnounced(texture, *contents, 0) : originalAddDirtyVolumes(texture, box);
+}
+
+// The texture a surface or volume belongs to, for as long as this lives; none for one of its own.
+class Container {
+public:
+  template <typename Piece>
+  explicit Container(Piece* piece) {
+    if (isOwnCall || FAILED(piece->GetContainer(__uuidof(IDirect3DBaseTexture9), reinterpret_cast<void**>(&texture)))) {
+      texture = nullptr;
+    }
+  }
+  ~Container() {
+    if (texture != nullptr) {
+      texture->Release();
+    }
+  }
+  Container(const Container&) = delete;
+  Container& operator=(const Container&) = delete;
+
+  IDirect3DBaseTexture9* texture = nullptr;
+};
+
+UINT partOf(IDirect3DBaseTexture9* texture, const Contents& contents, IDirect3DSurface9* wanted) {
+  const OwnCalls own;
+  for (UINT index = 0; index < contents.parts.size(); index++) {
+    IDirect3DSurface9* const surface = surfaceOf(texture, contents, index);
+    surface->Release();
+    if (surface == wanted) {
+      return index;
+    }
+  }
+  fatalError("Managed resources on Direct3D 9Ex: a surface is none of its texture's");
+}
+
+UINT partOf(IDirect3DBaseTexture9* texture, const Contents& contents, IDirect3DVolume9* wanted) {
+  const OwnCalls own;
+  for (UINT index = 0; index < contents.parts.size(); index++) {
+    IDirect3DVolume9* volume = nullptr;
+    requireResult(static_cast<IDirect3DVolumeTexture9*>(texture)->GetVolumeLevel(index, &volume), "GetVolumeLevel");
+    volume->Release();
+    if (volume == wanted) {
+      return index;
+    }
+  }
+  fatalError("Managed resources on Direct3D 9Ex: a volume is none of its texture's");
+}
+
+// The game draws into a surface in system memory, whose bytes become the part's when it is done.
+HRESULT beginDrawing(IDirect3DBaseTexture9* texture, Contents& contents, UINT index, HDC* context) {
+  const OwnCalls own;
+  Part& part = contents.parts[index];
+  if (part.locks != 0 || part.drawing != nullptr) {
+    return D3DERR_INVALIDCALL;
+  }
+  IDirect3DDevice9* device = nullptr;
+  IDirect3DSurface9* drawing = nullptr;
+  requireResult(texture->GetDevice(&device), "GetDevice");
+  requireResult(device->CreateOffscreenPlainSurface(part.width, part.height, contents.format, D3DPOOL_SYSTEMMEM, &drawing, nullptr),
+    "A surface to draw in");
+  device->Release();
+  D3DLOCKED_RECT locked = {};
+  bytesOf(part);
+  requireResult(drawing->LockRect(&locked, nullptr, 0), "Lock of a surface to draw in");
+  copyRows(contents, part, allOf(part), { locked.Pitch, 0, locked.pBits });
+  drawing->UnlockRect();
+  const HRESULT result = drawing->GetDC(context);
+  if (FAILED(result)) {
+    drawing->Release();
+    return result;
+  }
+  part.drawing = drawing;
+  return result;
+}
+
+HRESULT endDrawing(IDirect3DBaseTexture9* texture, Contents& contents, UINT index, HDC context) {
+  Part& part = contents.parts[index];
+  if (part.drawing == nullptr) {
+    return D3DERR_INVALIDCALL;
+  }
+  {
+    const OwnCalls own;
+    const HRESULT result = part.drawing->ReleaseDC(context);
+    if (FAILED(result)) {
+      return result;
+    }
+    D3DLOCKED_RECT locked = {};
+    requireResult(part.drawing->LockRect(&locked, nullptr, D3DLOCK_READONLY), "Lock of a surface drawn in");
+    for (UINT row = 0; row < part.height; row++) {
+      memcpy(part.bytes.get() + static_cast<size_t>(row) * part.rowBytes, static_cast<const BYTE*>(locked.pBits) + static_cast<ptrdiff_t>(row) * locked.Pitch,
+        static_cast<size_t>(part.width) * contents.layout.blockBytes);
+    }
+    part.drawing->UnlockRect();
+    part.drawing->Release();
+    part.drawing = nullptr;
+  }
+  upload(texture, contents, index, allOf(part));
+  return D3D_OK;
+}
+
+// The surfaces of a flat texture and those of a cube texture have their own code in Direct3D.
+template <D3DRESOURCETYPE textureKind>
 struct SurfaceDetours {
-  static inline LockSurfaceFunction originalLock = nullptr;
-  static inline UnlockSurfaceFunction originalUnlock = nullptr;
-  static inline GetSurfaceDCFunction originalGetDC = nullptr;
-  static inline ReleaseSurfaceDCFunction originalReleaseDC = nullptr;
+  typedef HRESULT (STDMETHODCALLTYPE* DescribeFunction)(IDirect3DSurface9*, D3DSURFACE_DESC*);
+  typedef HRESULT (STDMETHODCALLTYPE* LockFunction)(IDirect3DSurface9*, D3DLOCKED_RECT*, const RECT*, DWORD);
+  typedef HRESULT (STDMETHODCALLTYPE* UnlockFunction)(IDirect3DSurface9*);
+  typedef HRESULT (STDMETHODCALLTYPE* GetDCFunction)(IDirect3DSurface9*, HDC*);
+  typedef HRESULT (STDMETHODCALLTYPE* ReleaseDCFunction)(IDirect3DSurface9*, HDC);
+  static inline DescribeFunction originalDescribe = nullptr;
+  static inline LockFunction originalLock = nullptr;
+  static inline UnlockFunction originalUnlock = nullptr;
+  static inline GetDCFunction originalGetDC = nullptr;
+  static inline ReleaseDCFunction originalReleaseDC = nullptr;
 
-  static HRESULT STDMETHODCALLTYPE lock(IDirect3DSurface9* surface, D3DLOCKED_RECT* locked, const RECT* part, DWORD flags) {
-    const HookedCall call;
-    const HRESULT result = originalLock(surface, locked, part, flags);
-    if (SUCCEEDED(result) && call.isTheGames()) {
-      noteLock(textureOf(surface), (flags & D3DLOCK_READONLY) == 0);
+  static HRESULT STDMETHODCALLTYPE describe(IDirect3DSurface9* surface, D3DSURFACE_DESC* description) {
+    const HRESULT result = originalDescribe(surface, description);
+    if (SUCCEEDED(result)) {
+      const Container container(surface);
+      if (HeldContents(container.texture)) {
+        description->Pool = D3DPOOL_MANAGED;
+      }
     }
     return result;
+  }
+
+  static HRESULT STDMETHODCALLTYPE lock(IDirect3DSurface9* surface, D3DLOCKED_RECT* locked, const RECT* rectangle, DWORD flags) {
+    const Container container(surface);
+    const HeldContents contents(container.texture);
+    return contents ? lockRectangle(*contents, partOf(container.texture, *contents, surface), locked, rectangle, flags)
+      : originalLock(surface, locked, rectangle, flags);
   }
 
   static HRESULT STDMETHODCALLTYPE unlock(IDirect3DSurface9* surface) {
-    const HookedCall call;
-    const HRESULT result = originalUnlock(surface);
-    if (SUCCEEDED(result) && call.isTheGames()) {
-      noteUnlock(textureOf(surface));
-    }
-    return result;
+    const Container container(surface);
+    const HeldContents contents(container.texture);
+    return contents ? unlockTexture(container.texture, *contents, partOf(container.texture, *contents, surface)) : originalUnlock(surface);
   }
 
   static HRESULT STDMETHODCALLTYPE getDC(IDirect3DSurface9* surface, HDC* context) {
-    const HookedCall call;
-    const HRESULT result = originalGetDC(surface, context);
-    if (SUCCEEDED(result) && call.isTheGames()) {
-      noteLock(textureOf(surface), true);
-    }
-    return result;
+    const Container container(surface);
+    const HeldContents contents(container.texture);
+    return contents ? beginDrawing(container.texture, *contents, partOf(container.texture, *contents, surface), context)
+      : originalGetDC(surface, context);
   }
 
   static HRESULT STDMETHODCALLTYPE releaseDC(IDirect3DSurface9* surface, HDC context) {
-    const HookedCall call;
-    const HRESULT result = originalReleaseDC(surface, context);
-    if (SUCCEEDED(result) && call.isTheGames()) {
-      noteUnlock(textureOf(surface));
-    }
-    return result;
+    const Container container(surface);
+    const HeldContents contents(container.texture);
+    return contents ? endDrawing(container.texture, *contents, partOf(container.texture, *contents, surface), context)
+      : originalReleaseDC(surface, context);
   }
 
-  static void install(IDirect3DSurface9* surface, const char* releaseName, const char* lockName, const char* unlockName, const char* getDCName,
+  static void install(IDirect3DSurface9* surface, const char* describeName, const char* lockName, const char* unlockName, const char* getDCName,
       const char* releaseDCName) {
-    hookMethod(releaseName, surface, releaseSlot, &ReleaseDetour<kind>::releasePart, &ReleaseDetour<kind>::originalRelease);
+    hookMethod(describeName, surface, surfaceGetDescriptionSlot, &describe, &originalDescribe);
     hookMethod(lockName, surface, surfaceLockSlot, &lock, &originalLock);
     hookMethod(unlockName, surface, surfaceUnlockSlot, &unlock, &originalUnlock);
     hookMethod(getDCName, surface, surfaceGetDCSlot, &getDC, &originalGetDC);
     hookMethod(releaseDCName, surface, surfaceReleaseDCSlot, &releaseDC, &originalReleaseDC);
   }
 };
-// The kinds of the two; a texture's own kind is taken by the texture itself.
-const D3DRESOURCETYPE flatSurface = D3DRTYPE_SURFACE;
-const D3DRESOURCETYPE cubeSurface = static_cast<D3DRESOURCETYPE>(D3DRTYPE_FORCE_DWORD);
 
-template <D3DRESOURCETYPE kind, bool isLocking>
+typedef HRESULT (STDMETHODCALLTYPE* DescribeVolumeFunction)(IDirect3DVolume9*, D3DVOLUME_DESC*);
+typedef HRESULT (STDMETHODCALLTYPE* LockVolumeFunction)(IDirect3DVolume9*, D3DLOCKED_BOX*, const D3DBOX*, DWORD);
+typedef HRESULT (STDMETHODCALLTYPE* UnlockVolumeFunction)(IDirect3DVolume9*);
+DescribeVolumeFunction originalDescribeVolume = nullptr;
+LockVolumeFunction originalLockVolume = nullptr;
+UnlockVolumeFunction originalUnlockVolume = nullptr;
+
+HRESULT STDMETHODCALLTYPE describeVolumeDetour(IDirect3DVolume9* volume, D3DVOLUME_DESC* description) {
+  const HRESULT result = originalDescribeVolume(volume, description);
+  if (SUCCEEDED(result)) {
+    const Container container(volume);
+    if (HeldContents(container.texture)) {
+      description->Pool = D3DPOOL_MANAGED;
+    }
+  }
+  return result;
+}
+
+HRESULT STDMETHODCALLTYPE lockVolumeDetour(IDirect3DVolume9* volume, D3DLOCKED_BOX* locked, const D3DBOX* box, DWORD flags) {
+  const Container container(volume);
+  const HeldContents contents(container.texture);
+  return contents ? lockPart(*contents, partOf(container.texture, *contents, volume), box, flags, locked)
+    : originalLockVolume(volume, locked, box, flags);
+}
+
+HRESULT STDMETHODCALLTYPE unlockVolumeDetour(IDirect3DVolume9* volume) {
+  const Container container(volume);
+  const HeldContents contents(container.texture);
+  return contents ? unlockTexture(container.texture, *contents, partOf(container.texture, *contents, volume)) : originalUnlockVolume(volume);
+}
+
+// variant: 1 for a device with its own lock, plus 2 for one that processes vertices in software. Where the two kinds of
+// buffer share code, the detour of the vertex buffers serves both, so it leaves which it is to the object's own methods.
+template <typename Buffer>
+void uploadBuffer(Buffer* buffer, Contents& contents) {
+  Part& part = contents.parts[0];
+  if (part.locks != 0 || !part.isWritten) {
+    return;
+  }
+  const OwnCalls own;
+  const D3DBOX written = part.written;
+  part.isWritten = false;
+  void* target = nullptr;
+  requireResult(buffer->Lock(written.Left, written.Right - written.Left, &target, 0), "Lock of a buffer");
+  copyRows(contents, part, written, { 0, 0, target });
+  buffer->Unlock();
+}
+
+template <typename Buffer, int variant>
 struct BufferDetours {
-  static inline LockBufferFunction originalLock = nullptr;
-  static inline UnlockBufferFunction originalUnlock = nullptr;
+  typedef HRESULT (STDMETHODCALLTYPE* LockFunction)(Buffer*, UINT, UINT, void**, DWORD);
+  typedef HRESULT (STDMETHODCALLTYPE* UnlockFunction)(Buffer*);
+  static inline LockFunction originalLock = nullptr;
+  static inline UnlockFunction originalUnlock = nullptr;
 
-  static HRESULT STDMETHODCALLTYPE lock(IDirect3DResource9* buffer, UINT offset, UINT size, void** data, DWORD flags) {
-    const HookedCall call;
-    const HRESULT result = originalLock(buffer, offset, size, data, flags);
-    if (SUCCEEDED(result) && call.isTheGames()) {
-      noteLock(buffer, (flags & D3DLOCK_READONLY) == 0);
+  static HRESULT STDMETHODCALLTYPE lock(Buffer* buffer, UINT offset, UINT size, void** data, DWORD flags) {
+    const HeldContents contents(buffer);
+    if (!contents || contents->parts.empty()) {
+      return originalLock(buffer, offset, size, data, flags);
     }
+    const UINT length = contents->parts[0].byteCount;
+    if (data == nullptr || offset >= length || size > length - offset) {
+      return D3DERR_INVALIDCALL;
+    }
+    // A size of 0 is the rest of the buffer.
+    const D3DBOX box = { offset, 0, size == 0 ? length : offset + size, 1, 0, 1 };
+    D3DLOCKED_BOX locked = {};
+    const HRESULT result = lockPart(*contents, 0, &box, flags, &locked);
+    *data = locked.pBits;
     return result;
   }
 
-  static HRESULT STDMETHODCALLTYPE unlock(IDirect3DResource9* buffer) {
-    const HookedCall call;
-    const HRESULT result = originalUnlock(buffer);
-    if (SUCCEEDED(result) && call.isTheGames()) {
-      noteUnlock(buffer);
+  static HRESULT STDMETHODCALLTYPE unlock(Buffer* buffer) {
+    const HeldContents contents(buffer);
+    if (!contents || contents->parts.empty()) {
+      return originalUnlock(buffer);
     }
-    return result;
+    Part& part = contents->parts[0];
+    if (part.locks != 0) {
+      part.locks--;
+    }
+    if (!contents->isUnbound) {
+      uploadBuffer(buffer, *contents);
+    }
+    return D3D_OK;
   }
 
-  static void install(IDirect3DResource9* buffer, const char* lockName, const char* unlockName) {
+  static void install(Buffer* buffer, const char* lockName, const char* unlockName) {
     hookMethod(lockName, buffer, bufferLockSlot, &lock, &originalLock);
     hookMethod(unlockName, buffer, bufferUnlockSlot, &unlock, &originalUnlock);
   }
 };
 
-void installResourceHooks(IDirect3DDevice9* device) {
+template <typename Buffer>
+void prepareToBind(Buffer* buffer) {
+  if (unboundBuffers == 0) {
+    return;
+  }
+  const HeldContents contents(buffer);
+  if (contents && contents->isUnbound) {
+    contents->isUnbound = false;
+    unboundBuffers--;
+    uploadBuffer(buffer, *contents);
+  }
+}
+
+// On a device with its own lock, and on any while the game records a state block, these have other code.
+template <bool isLocking>
+struct BindDetours {
+  typedef HRESULT (STDMETHODCALLTYPE* SetStreamSourceFunction)(IDirect3DDevice9*, UINT, IDirect3DVertexBuffer9*, UINT, UINT);
+  typedef HRESULT (STDMETHODCALLTYPE* SetIndicesFunction)(IDirect3DDevice9*, IDirect3DIndexBuffer9*);
+  static inline SetStreamSourceFunction originalSetStreamSource = nullptr;
+  static inline SetIndicesFunction originalSetIndices = nullptr;
+
+  static HRESULT STDMETHODCALLTYPE setStreamSource(IDirect3DDevice9* device, UINT stream, IDirect3DVertexBuffer9* buffer, UINT offset,
+      UINT stride) {
+    prepareToBind(buffer);
+    return originalSetStreamSource(device, stream, buffer, offset, stride);
+  }
+
+  static HRESULT STDMETHODCALLTYPE setIndices(IDirect3DDevice9* device, IDirect3DIndexBuffer9* buffer) {
+    prepareToBind(buffer);
+    return originalSetIndices(device, buffer);
+  }
+
+  static void install(IDirect3DDevice9* device) {
+    hookMethod(isLocking ? "IDirect3DDevice9::SetStreamSource (locking)" : "IDirect3DDevice9::SetStreamSource", device,
+      deviceSetStreamSourceSlot, &setStreamSource, &originalSetStreamSource);
+    hookMethod(isLocking ? "IDirect3DDevice9::SetIndices (locking)" : "IDirect3DDevice9::SetIndices", device, deviceSetIndicesSlot,
+      &setIndices, &originalSetIndices);
+  }
+};
+
+template <typename Buffer, typename Description>
+struct BufferDescription {
+  typedef HRESULT (STDMETHODCALLTYPE* DescribeFunction)(Buffer*, Description*);
+  static inline DescribeFunction originalDescribe = nullptr;
+
+  static HRESULT STDMETHODCALLTYPE describe(Buffer* buffer, Description* description) {
+    const HRESULT result = originalDescribe(buffer, description);
+    if (SUCCEEDED(result) && HeldContents(buffer)) {
+      description->Pool = D3DPOOL_MANAGED;
+    }
+    return result;
+  }
+};
+
+template <int variant>
+void installBufferHooks(IDirect3DVertexBuffer9* vertices, IDirect3DIndexBuffer9* indices) {
+  static const char* const names[][4] = {
+    { "IDirect3DVertexBuffer9::Lock", "IDirect3DVertexBuffer9::Unlock", "IDirect3DIndexBuffer9::Lock", "IDirect3DIndexBuffer9::Unlock" },
+    { "IDirect3DVertexBuffer9::Lock (locking)", "IDirect3DVertexBuffer9::Unlock (locking)", "IDirect3DIndexBuffer9::Lock (locking)",
+      "IDirect3DIndexBuffer9::Unlock (locking)" },
+    { "IDirect3DVertexBuffer9::Lock (software)", "IDirect3DVertexBuffer9::Unlock (software)", "IDirect3DIndexBuffer9::Lock (software)",
+      "IDirect3DIndexBuffer9::Unlock (software)" },
+    { "IDirect3DVertexBuffer9::Lock (locking software)", "IDirect3DVertexBuffer9::Unlock (locking software)",
+      "IDirect3DIndexBuffer9::Lock (locking software)", "IDirect3DIndexBuffer9::Unlock (locking software)" },
+  };
+  BufferDetours<IDirect3DVertexBuffer9, variant>::install(vertices, names[variant][0], names[variant][1]);
+  BufferDetours<IDirect3DIndexBuffer9, variant>::install(indices, names[variant][2], names[variant][3]);
+}
+
+void installTextureHooks(IDirect3DDevice9* device) {
   const UINT size = 4;
-  const UINT bytes = 64;
-  IDirect3DTexture9* texture = nullptr;
+  IDirect3DTexture9* flat = nullptr;
   IDirect3DCubeTexture9* cube = nullptr;
   IDirect3DVolumeTexture9* volumes = nullptr;
-  IDirect3DSurface9* surface = nullptr;
-  IDirect3DSurface9* face = nullptr;
+  IDirect3DSurface9* flatSurface = nullptr;
+  IDirect3DSurface9* cubeSurface = nullptr;
   IDirect3DVolume9* volume = nullptr;
-  IDirect3DVertexBuffer9* vertices = nullptr;
-  IDirect3DIndexBuffer9* indices = nullptr;
-  requireResult(device->CreateTexture(size, size, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &texture, nullptr), "A sample texture");
-  requireResult(device->CreateCubeTexture(size, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &cube, nullptr), "A sample cube texture");
-  requireResult(device->CreateVolumeTexture(size, size, size, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &volumes, nullptr),
+  requireResult(device->CreateTexture(size, size, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &flat, nullptr), "A sample texture");
+  requireResult(device->CreateCubeTexture(size, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &cube, nullptr), "A sample cube texture");
+  requireResult(device->CreateVolumeTexture(size, size, size, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &volumes, nullptr),
     "A sample volume texture");
-  requireResult(texture->GetSurfaceLevel(0, &surface), "A sample surface");
-  requireResult(cube->GetCubeMapSurface(D3DCUBEMAP_FACE_POSITIVE_X, 0, &face), "A sample cube surface");
+  requireResult(flat->GetSurfaceLevel(0, &flatSurface), "A sample surface");
+  requireResult(cube->GetCubeMapSurface(D3DCUBEMAP_FACE_POSITIVE_X, 0, &cubeSurface), "A sample cube surface");
   requireResult(volumes->GetVolumeLevel(0, &volume), "A sample volume");
-  requireResult(device->CreateVertexBuffer(bytes, 0, 0, D3DPOOL_SYSTEMMEM, &vertices, nullptr), "A sample vertex buffer");
-  requireResult(device->CreateIndexBuffer(bytes, 0, D3DFMT_INDEX16, D3DPOOL_SYSTEMMEM, &indices, nullptr), "A sample index buffer");
 
-  hookMethod("IDirect3DTexture9::Release", texture, releaseSlot, &ReleaseDetour<D3DRTYPE_TEXTURE>::release,
-    &ReleaseDetour<D3DRTYPE_TEXTURE>::originalRelease);
-  hookMethod("IDirect3DCubeTexture9::Release", cube, releaseSlot, &ReleaseDetour<D3DRTYPE_CUBETEXTURE>::release,
-    &ReleaseDetour<D3DRTYPE_CUBETEXTURE>::originalRelease);
-  hookMethod("IDirect3DVolumeTexture9::Release", volumes, releaseSlot, &ReleaseDetour<D3DRTYPE_VOLUMETEXTURE>::release,
-    &ReleaseDetour<D3DRTYPE_VOLUMETEXTURE>::originalRelease);
-  hookMethod("IDirect3DVertexBuffer9::Release", vertices, releaseSlot, &ReleaseDetour<D3DRTYPE_VERTEXBUFFER>::release,
-    &ReleaseDetour<D3DRTYPE_VERTEXBUFFER>::originalRelease);
-  hookMethod("IDirect3DIndexBuffer9::Release", indices, releaseSlot, &ReleaseDetour<D3DRTYPE_INDEXBUFFER>::release,
-    &ReleaseDetour<D3DRTYPE_INDEXBUFFER>::originalRelease);
-  hookMethod("IDirect3DVolume9::Release", volume, releaseSlot, &ReleaseDetour<D3DRTYPE_VOLUME>::releasePart,
-    &ReleaseDetour<D3DRTYPE_VOLUME>::originalRelease);
-  DetailDetours<D3DRTYPE_TEXTURE>::install(texture, "IDirect3DTexture9::SetLOD", "IDirect3DTexture9::GetLOD");
-  DetailDetours<D3DRTYPE_CUBETEXTURE>::install(cube, "IDirect3DCubeTexture9::SetLOD", "IDirect3DCubeTexture9::GetLOD");
-  DetailDetours<D3DRTYPE_VOLUMETEXTURE>::install(volumes, "IDirect3DVolumeTexture9::SetLOD", "IDirect3DVolumeTexture9::GetLOD");
-  LevelDetours<D3DRTYPE_TEXTURE>::install(texture, "IDirect3DTexture9::LockRect", "IDirect3DTexture9::UnlockRect",
-    "IDirect3DTexture9::AddDirtyRect");
-  LevelDetours<D3DRTYPE_VOLUMETEXTURE>::install(volumes, "IDirect3DVolumeTexture9::LockBox", "IDirect3DVolumeTexture9::UnlockBox",
-    "IDirect3DVolumeTexture9::AddDirtyBox");
+  TextureDetours<IDirect3DTexture9, D3DSURFACE_DESC>::install(flat, "IDirect3DTexture9::GetLevelDesc", "IDirect3DTexture9::SetLOD",
+    "IDirect3DTexture9::GetLOD");
+  TextureDetours<IDirect3DCubeTexture9, D3DSURFACE_DESC>::install(cube, "IDirect3DCubeTexture9::GetLevelDesc",
+    "IDirect3DCubeTexture9::SetLOD", "IDirect3DCubeTexture9::GetLOD");
+  TextureDetours<IDirect3DVolumeTexture9, D3DVOLUME_DESC>::install(volumes, "IDirect3DVolumeTexture9::GetLevelDesc",
+    "IDirect3DVolumeTexture9::SetLOD", "IDirect3DVolumeTexture9::GetLOD");
+  hookMethod("IDirect3DTexture9::LockRect", flat, textureLockSlot, &lockFlatDetour, &originalLockFlat);
+  hookMethod("IDirect3DTexture9::UnlockRect", flat, textureUnlockSlot, &unlockFlatDetour, &originalUnlockFlat);
+  hookMethod("IDirect3DTexture9::AddDirtyRect", flat, textureAddDirtySlot, &addDirtyFlatDetour, &originalAddDirtyFlat);
   hookMethod("IDirect3DCubeTexture9::LockRect", cube, textureLockSlot, &lockCubeDetour, &originalLockCube);
   hookMethod("IDirect3DCubeTexture9::UnlockRect", cube, textureUnlockSlot, &unlockCubeDetour, &originalUnlockCube);
   hookMethod("IDirect3DCubeTexture9::AddDirtyRect", cube, textureAddDirtySlot, &addDirtyCubeDetour, &originalAddDirtyCube);
-  SurfaceDetours<flatSurface>::install(surface, "IDirect3DSurface9::Release", "IDirect3DSurface9::LockRect", "IDirect3DSurface9::UnlockRect",
-    "IDirect3DSurface9::GetDC", "IDirect3DSurface9::ReleaseDC");
-  SurfaceDetours<cubeSurface>::install(face, "Cube IDirect3DSurface9::Release", "Cube IDirect3DSurface9::LockRect",
+  hookMethod("IDirect3DVolumeTexture9::LockBox", volumes, textureLockSlot, &lockVolumesDetour, &originalLockVolumes);
+  hookMethod("IDirect3DVolumeTexture9::UnlockBox", volumes, textureUnlockSlot, &unlockVolumesDetour, &originalUnlockVolumes);
+  hookMethod("IDirect3DVolumeTexture9::AddDirtyBox", volumes, textureAddDirtySlot, &addDirtyVolumesDetour, &originalAddDirtyVolumes);
+  SurfaceDetours<D3DRTYPE_TEXTURE>::install(flatSurface, "IDirect3DSurface9::GetDesc", "IDirect3DSurface9::LockRect",
+    "IDirect3DSurface9::UnlockRect", "IDirect3DSurface9::GetDC", "IDirect3DSurface9::ReleaseDC");
+  SurfaceDetours<D3DRTYPE_CUBETEXTURE>::install(cubeSurface, "Cube IDirect3DSurface9::GetDesc", "Cube IDirect3DSurface9::LockRect",
     "Cube IDirect3DSurface9::UnlockRect", "Cube IDirect3DSurface9::GetDC", "Cube IDirect3DSurface9::ReleaseDC");
+  hookMethod("IDirect3DVolume9::GetDesc", volume, volumeGetDescriptionSlot, &describeVolumeDetour, &originalDescribeVolume);
   hookMethod("IDirect3DVolume9::LockBox", volume, volumeLockSlot, &lockVolumeDetour, &originalLockVolume);
   hookMethod("IDirect3DVolume9::UnlockBox", volume, volumeUnlockSlot, &unlockVolumeDetour, &originalUnlockVolume);
-  BufferDetours<D3DRTYPE_VERTEXBUFFER, false>::install(vertices, "IDirect3DVertexBuffer9::Lock", "IDirect3DVertexBuffer9::Unlock");
-  BufferDetours<D3DRTYPE_INDEXBUFFER, false>::install(indices, "IDirect3DIndexBuffer9::Lock", "IDirect3DIndexBuffer9::Unlock");
 
-  indices->Release();
-  vertices->Release();
   volume->Release();
-  face->Release();
-  surface->Release();
+  cubeSurface->Release();
+  flatSurface->Release();
   volumes->Release();
   cube->Release();
-  texture->Release();
+  flat->Release();
 }
 
-void installLockingHooks(IDirect3DDevice9* device) {
+}
+
+void installManagedResources(IDirect3DDevice9* device, DWORD behaviorFlags) {
   const UINT bytes = 64;
   IDirect3DVertexBuffer9* vertices = nullptr;
   IDirect3DIndexBuffer9* indices = nullptr;
-  requireResult(device->CreateVertexBuffer(bytes, 0, 0, D3DPOOL_SYSTEMMEM, &vertices, nullptr), "A sample vertex buffer");
-  requireResult(device->CreateIndexBuffer(bytes, 0, D3DFMT_INDEX16, D3DPOOL_SYSTEMMEM, &indices, nullptr), "A sample index buffer");
-  BufferDetours<D3DRTYPE_VERTEXBUFFER, true>::install(vertices, "IDirect3DVertexBuffer9::Lock (locking)",
-    "IDirect3DVertexBuffer9::Unlock (locking)");
-  BufferDetours<D3DRTYPE_INDEXBUFFER, true>::install(indices, "IDirect3DIndexBuffer9::Lock (locking)",
-    "IDirect3DIndexBuffer9::Unlock (locking)");
+  requireResult(device->CreateVertexBuffer(bytes, D3DUSAGE_WRITEONLY, 0, D3DPOOL_DEFAULT, &vertices, nullptr), "A sample vertex buffer");
+  requireResult(device->CreateIndexBuffer(bytes, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_DEFAULT, &indices, nullptr), "A sample index buffer");
+  const bool isLocking = (behaviorFlags & D3DCREATE_MULTITHREADED) != 0;
+  if ((behaviorFlags & D3DCREATE_SOFTWARE_VERTEXPROCESSING) == 0) {
+    isLocking ? installBufferHooks<1>(vertices, indices) : installBufferHooks<0>(vertices, indices);
+  } else {
+    isLocking ? installBufferHooks<3>(vertices, indices) : installBufferHooks<2>(vertices, indices);
+  }
+  typedef BufferDescription<IDirect3DVertexBuffer9, D3DVERTEXBUFFER_DESC> VertexDescription;
+  typedef BufferDescription<IDirect3DIndexBuffer9, D3DINDEXBUFFER_DESC> IndexDescription;
+  hookMethod("IDirect3DVertexBuffer9::GetDesc", vertices, bufferGetDescriptionSlot, &VertexDescription::describe,
+    &VertexDescription::originalDescribe);
+  hookMethod("IDirect3DIndexBuffer9::GetDesc", indices, bufferGetDescriptionSlot, &IndexDescription::describe, &IndexDescription::originalDescribe);
   indices->Release();
   vertices->Release();
+  installTextureHooks(device);
+  if (!isLocking) {
+    BindDetours<false>::install(device);
+  }
+  IDirect3DStateBlock9* recorded = nullptr;
+  requireResult(device->BeginStateBlock(), "BeginStateBlock");
   BindDetours<true>::install(device);
-}
+  requireResult(device->EndStateBlock(&recorded), "EndStateBlock");
+  recorded->Release();
 
-}
-
-void installManagedResources(IDirect3DDevice9* device, IDirect3DDevice9* multithreadedDevice) {
-  installResourceHooks(device);
-  installLockingHooks(multithreadedDevice);
-  BindDetours<false>::install(device);
   hookMethod("IDirect3DDevice9::CreateTexture", device, deviceCreateTextureSlot, &createTextureDetour, &originalCreateTexture);
   hookMethod("IDirect3DDevice9::CreateVolumeTexture", device, deviceCreateVolumeTextureSlot, &createVolumeTextureDetour,
     &originalCreateVolumeTexture);
-  hookMethod("IDirect3DDevice9::CreateCubeTexture", device, deviceCreateCubeTextureSlot, &createCubeTextureDetour,
-    &originalCreateCubeTexture);
+  hookMethod("IDirect3DDevice9::CreateCubeTexture", device, deviceCreateCubeTextureSlot, &createCubeTextureDetour, &originalCreateCubeTexture);
   hookMethod("IDirect3DDevice9::CreateVertexBuffer", device, deviceCreateVertexBufferSlot, &createVertexBufferDetour,
     &originalCreateVertexBuffer);
-  hookMethod("IDirect3DDevice9::CreateIndexBuffer", device, deviceCreateIndexBufferSlot, &createIndexBufferDetour,
-    &originalCreateIndexBuffer);
-  hookMethod("IDirect3DDevice9::GetTexture", device, deviceGetTextureSlot, &getTextureDetour, &originalGetTexture);
-  hookMethod("IDirect3DDevice9::GetStreamSource", device, deviceGetStreamSourceSlot, &getStreamSourceDetour, &originalGetStreamSource);
-  hookMethod("IDirect3DDevice9::GetIndices", device, deviceGetIndicesSlot, &getIndicesDetour, &originalGetIndices);
-  hookMethod("IDirect3DDevice9::DrawPrimitive", device, deviceDrawPrimitiveSlot, &drawPrimitiveDetour, &originalDrawPrimitive);
-  hookMethod("IDirect3DDevice9::DrawIndexedPrimitive", device, deviceDrawIndexedPrimitiveSlot, &drawIndexedPrimitiveDetour,
-    &originalDrawIndexedPrimitive);
-  hookMethod("IDirect3DDevice9::DrawPrimitiveUP", device, deviceDrawPrimitiveUPSlot, &drawPrimitiveUPDetour, &originalDrawPrimitiveUP);
-  hookMethod("IDirect3DDevice9::DrawIndexedPrimitiveUP", device, deviceDrawIndexedPrimitiveUPSlot, &drawIndexedPrimitiveUPDetour,
-    &originalDrawIndexedPrimitiveUP);
-  hookMethod("IDirect3DDevice9::DrawRectPatch", device, deviceDrawRectPatchSlot, &drawRectPatchDetour, &originalDrawRectPatch);
-  hookMethod("IDirect3DDevice9::DrawTriPatch", device, deviceDrawTriPatchSlot, &drawTriPatchDetour, &originalDrawTriPatch);
+  hookMethod("IDirect3DDevice9::CreateIndexBuffer", device, deviceCreateIndexBufferSlot, &createIndexBufferDetour, &originalCreateIndexBuffer);
+}
+
+ULONG managedPassageReferences(IDirect3DDevice9* device) {
+  return passagesDevice == device ? passageCount.load() : 0;
+}
+
+void releaseManagedPassages(IDirect3DDevice9* device) {
+  AcquireSRWLockExclusive(&passagesLock);
+  if (passagesDevice == device) {
+    while (!passages.empty()) {
+      dropLastPassage();
+    }
+    passagesDevice = nullptr;
+  }
+  ReleaseSRWLockExclusive(&passagesLock);
 }
 
 ManagedTotals managedTotals() {
-  const PairsLocked locked;
-  return totals;
+  return { textureCount, bufferCount, copyBytes, uploadCount, uploadedBytes };
 }

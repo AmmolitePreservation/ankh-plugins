@@ -2,6 +2,7 @@
 
 #include "direct3D9.h"
 #include "fatalError.h"
+#include "managedResources.h"
 #include "methodTable.h"
 #include "sessionLog.h"
 
@@ -69,8 +70,11 @@ void limitFrameQueue(IDirect3DDevice9* device) {
 // The device ends with the game's last reference, as if the canvas were not there.
 ULONG STDMETHODCALLTYPE releaseDetour(IDirect3DDevice9* device) {
   const ULONG left = originalRelease(device);
-  const ULONG own = canvas.surfaceReferences + canvas.stateReferences;
-  if (device != canvas.device || own == 0 || left < own) {
+  if (device != canvas.device || canvas.stateReferences == 0) {
+    return left;
+  }
+  const ULONG own = canvas.surfaceReferences + canvas.stateReferences + managedPassageReferences(device);
+  if (left < own) {
     return left;
   }
   if (left > own) {
@@ -78,6 +82,7 @@ ULONG STDMETHODCALLTYPE releaseDetour(IDirect3DDevice9* device) {
   }
   Canvas ending = canvas;
   canvas = Canvas();
+  releaseManagedPassages(device);
   letGo(ending.surface);
   letGo(ending.depth);
   letGo(ending.newDeviceState);
@@ -184,6 +189,7 @@ void retireDevice(HRESULT (STDMETHODCALLTYPE* resetDevice)(IDirect3DDevice9*, D3
   }
   Canvas ending = canvas;
   canvas = Canvas();
+  releaseManagedPassages(ending.device);
   writeLogLine("INFO", "flipDeviceRetired references=%lu", referencesOf(ending.device) - ending.surfaceReferences - ending.stateReferences);
   const HWND window = CreateWindowExA(WS_EX_NOACTIVATE, "STATIC", "", WS_POPUP, 0, 0, 8, 8, nullptr, nullptr, nullptr, nullptr);
   if (window == nullptr) {

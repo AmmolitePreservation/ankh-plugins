@@ -2,25 +2,28 @@
 
 #include <d3d9.h>
 
-#include <cstddef>
+// Direct3D 9Ex has no managed pool. Where the game asks for a managed texture or buffer it gets one on the graphics card,
+// with a copy of its contents in plain memory beside it: that is what the game locks, reads and writes, and what it has
+// written goes to the graphics card at the unlock. A buffer the game only writes to needs no copy. (A texture of Direct3D's
+// own in system memory in place of the copy takes about 40 KB more than its pixels, and games have thousands.)
 
-// Direct3D 9Ex has no managed pool. Where the game asks for a managed texture or buffer it gets one in system memory,
-// which it locks, reads and releases like any other; binding it binds its twin on the graphics card, brought up to date
-// before the next draw.
-//
-// Direct3D has two versions of the methods that bind something or lock a buffer: one that takes the device's lock, for
-// devices made with D3DCREATE_MULTITHREADED and while a state block is recorded, and one that does not. A device of each
-// kind gives the hooks both.
-void installManagedResources(IDirect3DDevice9* device, IDirect3DDevice9* multithreadedDevice);
+// Installs the hooks with resources of the device the game is about to get, made with these behavior flags. Direct3D has
+// other code for locking buffers on a device with its own lock (D3DCREATE_MULTITHREADED) and on one that processes vertices
+// in software.
+void installManagedResources(IDirect3DDevice9* device, DWORD behaviorFlags);
+
+// The textures kept for passing contents to the graphics card each hold a reference on the device, which the game's own
+// count must leave out, and end with it.
+ULONG managedPassageReferences(IDirect3DDevice9* device);
+void releaseManagedPassages(IDirect3DDevice9* device);
 
 struct ManagedTotals {
-  size_t textures;
-  size_t buffers;
-  unsigned long long textureUpdates;
-  unsigned long long bufferUpdates;
-  unsigned long long bufferUpdateBytes;
-  // Buffers filled again while the graphics card may have been reading them, which waits for it.
-  unsigned long long bufferWaits;
+  long textures;
+  long buffers;
+  // What the copies take, and what has gone to the graphics card since the start.
+  long long copyBytes;
+  long long uploads;
+  long long uploadedBytes;
 };
 
 ManagedTotals managedTotals();

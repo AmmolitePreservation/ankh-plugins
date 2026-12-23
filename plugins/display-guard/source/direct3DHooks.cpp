@@ -132,8 +132,8 @@ static void logManagedTotals() {
   }
   loggedAt = now;
   const ManagedTotals totals = managedTotals();
-  writeLogLine("INFO", "managedResources textures=%zu buffers=%zu textureUpdates=%llu bufferUpdates=%llu bufferUpdateBytes=%llu bufferWaits=%llu",
-    totals.textures, totals.buffers, totals.textureUpdates, totals.bufferUpdates, totals.bufferUpdateBytes, totals.bufferWaits);
+  writeLogLine("INFO", "managedResources textures=%ld buffers=%ld copyBytes=%lld uploads=%lld uploadedBytes=%lld", totals.textures,
+    totals.buffers, totals.copyBytes, totals.uploads, totals.uploadedBytes);
 }
 
 // The monitor has another mode than when the chain was made: the chain is made anew behind the game's back.
@@ -299,6 +299,59 @@ static void hookDevice(IDirect3DDevice9* device) {
   hookPresents(device, &presentDetour, &originalPresent, &swapChainPresentDetour, &originalSwapChainPresent);
 }
 
+static IDirect3DDevice9Ex* createSampleDevice(IDirect3D9Ex* direct3D, HWND window, DWORD behavior) {
+  D3DPRESENT_PARAMETERS parameters = {};
+  parameters.Windowed = TRUE;
+  parameters.SwapEffect = D3DSWAPEFFECT_DISCARD;
+  parameters.hDeviceWindow = window;
+  IDirect3DDevice9Ex* device = nullptr;
+  // Without FPU_PRESERVE Direct3D would leave the game's thread computing in single precision.
+  const DWORD always = D3DCREATE_NOWINDOWCHANGES | D3DCREATE_FPU_PRESERVE;
+  const HRESULT result = direct3D->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window, always | behavior, &parameters, nullptr, &device);
+  if (FAILED(result)) {
+    fatalError("Flip presentation: no Direct3D 9Ex device (0x%08lX)", static_cast<unsigned long>(result));
+  }
+  return device;
+}
+
+// With flip, the hooks go in with a device of our own before the game's exists, so they lie beneath those other plugins put
+// in when it does: what these draw at Present is on the canvas before it is copied. Ours behaves as the game's will, since
+// Direct3D has other code for other behavior (managedResources.h).
+static void prepareFlip(IDirect3D9* direct3D, DWORD behaviorFlags) {
+  static DWORD preparedBehavior[4] = {};
+  static size_t preparedCount = 0;
+  const DWORD behavior = behaviorFlags & (D3DCREATE_MULTITHREADED | D3DCREATE_PUREDEVICE | D3DCREATE_SOFTWARE_VERTEXPROCESSING |
+    D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MIXED_VERTEXPROCESSING);
+  for (size_t index = 0; index < preparedCount; index++) {
+    if (preparedBehavior[index] == behavior) {
+      return;
+    }
+  }
+  if (preparedCount == ARRAYSIZE(preparedBehavior)) {
+    fatalError("Flip presentation: the game makes devices of more than %zu behaviors", ARRAYSIZE(preparedBehavior));
+  }
+  preparedBehavior[preparedCount] = behavior;
+  preparedCount++;
+  IDirect3D9Ex* extended = nullptr;
+  const HWND window = CreateWindowExA(WS_EX_NOACTIVATE, "STATIC", "", WS_POPUP, 0, 0, 8, 8, nullptr, nullptr, nullptr, nullptr);
+  if (window == nullptr) {
+    fatalError("Flip presentation: no window for a sample device (error %lu)", GetLastError());
+  }
+  const HRESULT result = direct3D->QueryInterface(__uuidof(IDirect3D9Ex), reinterpret_cast<void**>(&extended));
+  if (FAILED(result)) {
+    fatalError("Flip presentation: Direct3D is not the extended one (0x%08lX)", static_cast<unsigned long>(result));
+  }
+  IDirect3DDevice9Ex* const device = createSampleDevice(extended, window, behavior);
+  queueHooks();
+  installManagedResources(device, behavior);
+  installFlipPresentation(device);
+  hookDevice(device);
+  applyQueuedHooks();
+  device->Release();
+  extended->Release();
+  DestroyWindow(window);
+}
+
 static HRESULT STDMETHODCALLTYPE createDeviceDetour(IDirect3D9* direct3D, UINT adapter, D3DDEVTYPE deviceType, HWND focus,
     DWORD behaviorFlags, D3DPRESENT_PARAMETERS* parameters, IDirect3DDevice9** device) {
   if (parameters == nullptr || device == nullptr) {
@@ -307,6 +360,7 @@ static HRESULT STDMETHODCALLTYPE createDeviceDetour(IDirect3D9* direct3D, UINT a
   const D3DPRESENT_PARAMETERS requested = *parameters;
   AppliedParameters applied = appliedParameters(requested);
   if (presentation == Presentation::flip) {
+    prepareFlip(direct3D, behaviorFlags);
     retireDevice(originalReset);
   }
   const HRESULT result = originalCreateDevice(direct3D, adapter, deviceType, focus, behaviorFlags, &applied.toDevice, device);
@@ -326,50 +380,7 @@ static HRESULT STDMETHODCALLTYPE createDeviceDetour(IDirect3D9* direct3D, UINT a
   return result;
 }
 
-static IDirect3DDevice9Ex* createSampleDevice(IDirect3D9Ex* direct3D, HWND window, DWORD behavior) {
-  D3DPRESENT_PARAMETERS parameters = {};
-  parameters.Windowed = TRUE;
-  parameters.SwapEffect = D3DSWAPEFFECT_DISCARD;
-  parameters.hDeviceWindow = window;
-  IDirect3DDevice9Ex* device = nullptr;
-  // Without FPU_PRESERVE Direct3D would leave the game's thread computing in single precision.
-  const DWORD always = D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_NOWINDOWCHANGES | D3DCREATE_FPU_PRESERVE;
-  const HRESULT result = direct3D->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window, always | behavior, &parameters, nullptr, &device);
-  if (FAILED(result)) {
-    fatalError("Flip presentation: no Direct3D 9Ex device (0x%08lX)", static_cast<unsigned long>(result));
-  }
-  return device;
-}
-
-// With flip, the hooks go in with devices of our own before the game's exists, so they lie beneath those other plugins put
-// in when it does: what these draw at Present is on the canvas before it is copied.
-static void prepareFlip(IDirect3D9* direct3D) {
-  IDirect3D9Ex* extended = nullptr;
-  const HWND window = CreateWindowExA(WS_EX_NOACTIVATE, "STATIC", "", WS_POPUP, 0, 0, 8, 8, nullptr, nullptr, nullptr, nullptr);
-  if (window == nullptr) {
-    fatalError("Flip presentation: no window for a sample device (error %lu)", GetLastError());
-  }
-  const HRESULT result = direct3D->QueryInterface(__uuidof(IDirect3D9Ex), reinterpret_cast<void**>(&extended));
-  if (FAILED(result)) {
-    fatalError("Flip presentation: Direct3D is not the extended one (0x%08lX)", static_cast<unsigned long>(result));
-  }
-  IDirect3DDevice9Ex* const device = createSampleDevice(extended, window, 0);
-  IDirect3DDevice9Ex* const multithreadedDevice = createSampleDevice(extended, window, D3DCREATE_MULTITHREADED);
-  queueHooks();
-  installManagedResources(device, multithreadedDevice);
-  installFlipPresentation(device);
-  hookDevice(device);
-  applyQueuedHooks();
-  multithreadedDevice->Release();
-  device->Release();
-  extended->Release();
-  DestroyWindow(window);
-}
-
 static void onDirect3DCreated(IDirect3D9* direct3D) {
-  if (presentation == Presentation::flip) {
-    prepareFlip(direct3D);
-  }
   hookMethod("IDirect3D9::CreateDevice", direct3D, direct3DCreateDeviceSlot, &createDeviceDetour, &originalCreateDevice);
 }
 
