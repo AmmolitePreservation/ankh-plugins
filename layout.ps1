@@ -160,7 +160,7 @@ function Get-GameArchitecture {
 }
 
 function Get-DiagnosticPlugins {
-  return @("stability-guard.dll", "display-report.dll")
+  return @("stability-guard.dll", "display-report.dll", "resource-report.dll")
 }
 
 function Get-CentralBinaryFolder {
