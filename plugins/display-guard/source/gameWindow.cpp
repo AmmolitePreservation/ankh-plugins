@@ -77,6 +77,11 @@ static bool isRestorePending = false;
 static bool isFrontPending = false;
 static UINT restoreMessage = 0;
 static UINT frontMessage = 0;
+static UINT placeMessage = 0;
+// While a launcher's place is being taken: the game's size stays what it was, so it hears nothing of it. Some reset their
+// device for every size message.
+static bool isBeingPlaced = false;
+static volatile bool isSmallWindow = false;
 static SRWLOCK stateLock = SRWLOCK_INIT;
 static GameWindow gameWindow = {};
 
@@ -89,6 +94,23 @@ static GameWindow currentGame() {
 
 static bool isGameWindow(HWND window) {
   return window != nullptr && window == currentGame().window;
+}
+
+bool placeGameWindow(const RECT* rectangle, bool isSmall) {
+  if (isWindowKeptOverMonitor()) {
+    return false;
+  }
+  if (rectangle == nullptr) {
+    resetWindowRectangle();
+  } else {
+    setWindowRectangle(*rectangle);
+  }
+  isSmallWindow = isSmall;
+  const HWND window = currentGame().window;
+  if (window != nullptr) {
+    PostMessageA(window, placeMessage, 0, 0);
+  }
+  return true;
 }
 
 bool gameBackBuffer(HWND* window, UINT* width, UINT* height) {
@@ -107,9 +129,9 @@ static bool letterboxOf(HWND window, Letterbox* letterbox) {
   if (window == nullptr || window != game.window || game.backBufferWidth == 0) {
     return false;
   }
-  // The window covers the monitor, so the picture is placed in the monitor's size rather than the live client
-  // rectangle, which is empty while the window is minimized.
-  const RECT target = monitorRectangle(monitor);
+  // The picture is placed in the size the window has when it is shown rather than the live client rectangle, which is
+  // empty while the window is minimized.
+  const RECT target = windowRectangle(monitor);
   const RECT client = { 0, 0, target.right - target.left, target.bottom - target.top };
   const RECT picture = presentationRectangle(game.backBufferWidth, game.backBufferHeight, client);
   if (IsRectEmpty(&picture)) {
@@ -220,6 +242,23 @@ static LRESULT CALLBACK gameWindowProcedure(HWND window, UINT message, WPARAM wo
         updateCursorConfinement(window, true);
       }
     }
+    return 0;
+  }
+  if (message == placeMessage) {
+    if (!IsIconic(window)) {
+      isBeingPlaced = true;
+      placeBorderless(window, monitor);
+      isBeingPlaced = false;
+      if (isGameInForeground()) {
+        updateCursorConfinement(window, true);
+      }
+    }
+    return 0;
+  }
+  if (message == WM_MOUSEACTIVATE && isSmallWindow && !isGameInForeground()) {
+    return MA_ACTIVATEANDEAT;
+  }
+  if (message == WM_SIZE && isBeingPlaced) {
     return 0;
   }
   // The style is kept borderless here rather than where the game calls SetWindowLong, so a library the game loads,
@@ -600,7 +639,8 @@ void installGameWindowHooks(const Configuration& configuration) {
   isStartupShowPending = configuration.startMinimized;
   restoreMessage = RegisterWindowMessageA("ankh-plugins.display-guard.restoreBorderless");
   frontMessage = RegisterWindowMessageA("ankh-plugins.display-guard.bringToFront");
-  if (restoreMessage == 0 || frontMessage == 0) {
+  placeMessage = RegisterWindowMessageA("ankh-plugins.display-guard.place");
+  if (restoreMessage == 0 || frontMessage == 0 || placeMessage == 0) {
     fatalError("RegisterWindowMessageA failed (error %lu)", GetLastError());
   }
   installExportHook("user32.dll", windowLongName("SetWindowLong") "A", reinterpret_cast<void*>(&setWindowLongADetour),

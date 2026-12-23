@@ -25,6 +25,7 @@ static BOOL WINAPI setPixelFormatDetour(HDC deviceContext, int format, const PIX
   if (renderResolution != RenderResolution::native) {
     fatalError("The game draws with OpenGL into its window itself, so display-guard.cfg's renderResolution must be native");
   }
+  keepWindowOverMonitor();
   const RECT target = monitorRectangle(monitor);
   const SIZE native = nativeBackBufferSize(target.right - target.left, target.bottom - target.top);
   if (native.cx <= 0 || native.cy <= 0) {

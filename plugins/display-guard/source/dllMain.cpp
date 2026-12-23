@@ -17,12 +17,39 @@
 
 #include <windows.h>
 
+#include <cstdio>
+#include <cstring>
 #include <string>
 
 static const char* const pluginName = "display-guard";
 static const char* const displayGuardVersion = "0.1.0";
 
 static bool isLoaded = false;
+
+// place <left> <top> <width> <height> [small], in the desktop's coordinates, or place monitor.
+static int placeCommand(const char* argument, char* reply, int replyCapacity) {
+  RECT place = {};
+  long width = 0;
+  long height = 0;
+  char size[8] = "";
+  char rest = 0;
+  const long smallestWidth = 160;
+  const long smallestHeight = 90;
+  const bool isMonitor = strcmp(argument, "monitor") == 0;
+  const int count = isMonitor ? 0 : sscanf(argument, "%ld %ld %ld %ld %7s %c", &place.left, &place.top, &width, &height, size, &rest);
+  const bool isSmall = count == 5 && strcmp(size, "small") == 0;
+  if (!isMonitor && ((count != 4 && !isSmall) || width < smallestWidth || height < smallestHeight)) {
+    return snprintf(reply, static_cast<size_t>(replyCapacity), "error place takes monitor, or left, top, width and height, at least %ldx%ld, "
+      "and small for one beside a large one", smallestWidth, smallestHeight);
+  }
+  place.right = place.left + width;
+  place.bottom = place.top + height;
+  if (!placeGameWindow(isMonitor ? nullptr : &place, isSmall)) {
+    return snprintf(reply, static_cast<size_t>(replyCapacity), "error this game's picture has the size of its window, so it stays over the monitor");
+  }
+  writeLogLine("INFO", "windowPlaced left=%ld top=%ld width=%ld height=%ld", place.left, place.top, width, height);
+  return snprintf(reply, static_cast<size_t>(replyCapacity), "ok");
+}
 
 extern "C" {
 
@@ -64,6 +91,7 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
   installOpenGLPresenter();
   installInputHooks(configuration);
   installGammaHooks();
+  host->registerCommand("place", &placeCommand);
   writeLogLine("INFO", "loadComplete");
   return 0;
 }

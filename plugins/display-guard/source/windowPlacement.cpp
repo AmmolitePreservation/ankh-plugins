@@ -45,6 +45,45 @@ RECT monitorRectangle(const std::string& monitor) {
   return search.rectangle;
 }
 
+static SRWLOCK placeLock = SRWLOCK_INIT;
+static bool hasOwnPlace = false;
+static RECT ownPlace = {};
+static bool isMonitorOnly = false;
+
+RECT windowRectangle(const std::string& monitor) {
+  AcquireSRWLockShared(&placeLock);
+  const bool isOwn = hasOwnPlace && !isMonitorOnly;
+  const RECT place = ownPlace;
+  ReleaseSRWLockShared(&placeLock);
+  return isOwn ? place : monitorRectangle(monitor);
+}
+
+void setWindowRectangle(const RECT& rectangle) {
+  AcquireSRWLockExclusive(&placeLock);
+  hasOwnPlace = true;
+  ownPlace = rectangle;
+  ReleaseSRWLockExclusive(&placeLock);
+}
+
+void resetWindowRectangle() {
+  AcquireSRWLockExclusive(&placeLock);
+  hasOwnPlace = false;
+  ReleaseSRWLockExclusive(&placeLock);
+}
+
+void keepWindowOverMonitor() {
+  AcquireSRWLockExclusive(&placeLock);
+  isMonitorOnly = true;
+  ReleaseSRWLockExclusive(&placeLock);
+}
+
+bool isWindowKeptOverMonitor() {
+  AcquireSRWLockShared(&placeLock);
+  const bool isKept = isMonitorOnly;
+  ReleaseSRWLockShared(&placeLock);
+  return isKept;
+}
+
 LONG borderlessStyle(LONG style) {
   return (style & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_BORDER)) | WS_POPUP;
 }
@@ -54,7 +93,7 @@ LONG borderlessExtendedStyle(LONG extendedStyle) {
 }
 
 bool placeBorderless(HWND window, const std::string& monitor) {
-  const RECT target = monitorRectangle(monitor);
+  const RECT target = windowRectangle(monitor);
   const LONG style = GetWindowLongA(window, GWL_STYLE);
   const LONG extendedStyle = GetWindowLongA(window, GWL_EXSTYLE);
   const LONG wantedStyle = borderlessStyle(style);

@@ -18,5 +18,11 @@ void adoptGameWindow(HWND window, UINT backBufferWidth, UINT backBufferHeight, b
 // Records a new back buffer size for the game's main window. Fatal for any other window.
 void setGameBackBuffer(HWND window, UINT width, UINT height);
 
+// Puts the game's window into this place on the screen, or, with null, back over its monitor, once its thread comes round to
+// it; before the window exists it is made there. False for a game whose picture cannot be another size than its window
+// OpenGL). isSmall is for one of several beside a large one: the click that activates it goes no further, so picking a game
+// does nothing in it.
+bool placeGameWindow(const RECT* rectangle, bool isSmall);
+
 // The game's main window and its back buffer size. False until a device exists.
 bool gameBackBuffer(HWND* window, UINT* width, UINT* height);

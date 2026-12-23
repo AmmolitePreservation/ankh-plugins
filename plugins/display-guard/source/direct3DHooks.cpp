@@ -58,8 +58,8 @@ static D3DPRESENT_PARAMETERS windowedParameters(const D3DPRESENT_PARAMETERS& req
   return applied;
 }
 
-static SIZE monitorSize() {
-  const RECT target = monitorRectangle(monitor);
+static SIZE windowSize() {
+  const RECT target = windowRectangle(monitor);
   return { target.right - target.left, target.bottom - target.top };
 }
 
@@ -82,7 +82,7 @@ static AppliedParameters appliedParameters(const D3DPRESENT_PARAMETERS& requeste
   applied.toGame.SwapEffect = requested.SwapEffect;
   applied.toGame.MultiSampleType = requested.MultiSampleType;
   applied.toGame.MultiSampleQuality = requested.MultiSampleQuality;
-  applied.toDevice = flipChainParameters(applied.toGame, monitorSize());
+  applied.toDevice = flipChainParameters(applied.toGame, windowSize());
   return applied;
 }
 
@@ -103,8 +103,9 @@ static HWND presentWindow(const D3DPRESENT_PARAMETERS& parameters) {
 
 // A size change is asked for once, with the message a resized window sends; the game resizes its device when it handles
 // it, and the reset takes the new size.
-static void followNativeBackBufferSize(HWND window, UINT width, UINT height, const RECT& client) {
-  const SIZE wanted = nativeBackBufferSize(client.right - client.left, client.bottom - client.top);
+static void followNativeBackBufferSize(HWND window, UINT width, UINT height) {
+  const RECT target = monitorRectangle(monitor);
+  const SIZE wanted = nativeBackBufferSize(target.right - target.left, target.bottom - target.top);
   if (wanted.cx == static_cast<LONG>(width) && wanted.cy == static_cast<LONG>(height)) {
     requestedSize = {};
     return;
@@ -190,7 +191,7 @@ static const RECT* letterboxedDestination(HWND overrideWindow, RECT* picture) {
     return nullptr;
   }
   if (renderResolution == RenderResolution::native) {
-    followNativeBackBufferSize(window, width, height, client);
+    followNativeBackBufferSize(window, width, height);
   }
   *picture = presentationRectangle(width, height, client);
   // Bar erasure belongs to normal window repaint handling, not a GDI GetDC
