@@ -3,6 +3,7 @@
 #include "direct3D9.h"
 #include "fatalError.h"
 #include "methodTable.h"
+#include "pixelLayout.h"
 #include "reportCounters.h"
 #include "sessionLog.h"
 
@@ -78,14 +79,14 @@ const char* const resourceKindNames[] = { "texture", "cubeTexture", "volumeTextu
 struct ResourceGroup {
   ResourceKind kind;
   D3DPOOL pool;
-  bool isDynamic;
+  DWORD usage;
   D3DFORMAT format;
   UINT width;
   UINT height;
 
   bool operator<(const ResourceGroup& other) const {
-    return std::tie(kind, pool, isDynamic, format, width, height) <
-      std::tie(other.kind, other.pool, other.isDynamic, other.format, other.width, other.height);
+    return std::tie(kind, pool, usage, format, width, height) <
+      std::tie(other.kind, other.pool, other.usage, other.format, other.width, other.height);
   }
 };
 
@@ -182,19 +183,19 @@ void followTexture(IDirect3DBaseTexture9* texture, ResourceKind kind, UINT width
     countTextureUpload(bytes);
   }
   follow(texture, { isTarget ? ResourceKind::renderTarget : isDepth ? ResourceKind::depthStencil : kind, pool,
-    (usage & D3DUSAGE_DYNAMIC) != 0, format, width, height }, bytes);
+    usage, format, width, height }, bytes);
 }
 
 void followSurface(IDirect3DSurface9* surface, ResourceKind kind, UINT width, UINT height, D3DFORMAT format, D3DPOOL pool,
     D3DMULTISAMPLE_TYPE multisample) {
   const size_t bytes = chainBytes(format, width, height, 1, 1) * std::max<size_t>(1, multisample);
   countRenderTargetAllocation(bytes);
-  follow(surface, { kind, pool, false, format, width, height }, bytes);
+  follow(surface, { kind, pool, 0, format, width, height }, bytes);
 }
 
 void followBuffer(IDirect3DResource9* buffer, ResourceKind kind, UINT length, DWORD usage, D3DPOOL pool) {
   countBufferUpload(length);
-  follow(buffer, { kind, pool, (usage & D3DUSAGE_DYNAMIC) != 0, D3DFMT_UNKNOWN, 0, 0 }, length);
+  follow(buffer, { kind, pool, usage, D3DFMT_UNKNOWN, 0, 0 }, length);
 }
 
 const char* poolName(D3DPOOL pool) {
@@ -362,28 +363,16 @@ void onDirect3DCreated(IDirect3D9* direct3D) {
 }
 
 size_t direct3D9SurfaceBytes(unsigned long format, unsigned width, unsigned height) {
-  const size_t pixels = static_cast<size_t>(width) * height;
-  const size_t blocks = static_cast<size_t>((width + 3) / 4) * ((height + 3) / 4);
   switch (format) {
-    case D3DFMT_DXT1:
-      return blocks * 8;
-    case D3DFMT_DXT2: case D3DFMT_DXT3: case D3DFMT_DXT4: case D3DFMT_DXT5:
-      return blocks * 16;
-    case D3DFMT_A8: case D3DFMT_L8: case D3DFMT_P8:
-      return pixels;
-    case D3DFMT_R5G6B5: case D3DFMT_X1R5G5B5: case D3DFMT_A1R5G5B5: case D3DFMT_A4R4G4B4: case D3DFMT_A8L8: case D3DFMT_D16:
-    case D3DFMT_L16: case D3DFMT_INDEX16:
-      return pixels * 2;
-    case D3DFMT_A16B16G16R16F: case D3DFMT_A16B16G16R16:
-      return pixels * 8;
-    case D3DFMT_A32B32G32R32F:
-      return pixels * 16;
-    case D3DFMT_A8R8G8B8: case D3DFMT_X8R8G8B8: case D3DFMT_A8B8G8R8: case D3DFMT_X8B8G8R8: case D3DFMT_A2R10G10B10:
-    case D3DFMT_A2B10G10R10: case D3DFMT_D24S8: case D3DFMT_D24X8: case D3DFMT_D32: case D3DFMT_R32F: case D3DFMT_G16R16:
-    case D3DFMT_INDEX32: case D3DFMT_R8G8B8:
-      return pixels * 4;
-    default:
-      return 0;
+    case D3DFMT_D16: case D3DFMT_INDEX16:
+      return static_cast<size_t>(width) * height * 2;
+    case D3DFMT_D24S8: case D3DFMT_D24X8: case D3DFMT_D32: case D3DFMT_INDEX32:
+      return static_cast<size_t>(width) * height * 4;
+    default: {
+      const PixelLayout layout = pixelLayoutOf(static_cast<D3DFORMAT>(format));
+      return static_cast<size_t>((width + layout.blockWidth - 1) / layout.blockWidth) * ((height + layout.blockHeight - 1) / layout.blockHeight) *
+        layout.blockBytes;
+    }
   }
 }
 
@@ -395,13 +384,13 @@ void writeDirect3D9Resources() {
   ReleaseSRWLockShared(&liveLock);
   std::map<ResourceGroup, Held> kinds;
   for (const auto& [group, held] : groups) {
-    Held& kind = kinds[{ group.kind, group.pool, group.isDynamic, D3DFMT_UNKNOWN, 0, 0 }];
+    Held& kind = kinds[{ group.kind, group.pool, group.usage, D3DFMT_UNKNOWN, 0, 0 }];
     kind.count += held.count;
     kind.bytes += held.bytes;
   }
   for (const auto& [kind, held] : kinds) {
-    writeLogLine("INFO", "liveResources kind=%s pool=%s dynamic=%d count=%zu MB=%.1f", resourceKindNames[static_cast<size_t>(kind.kind)],
-      poolName(kind.pool), kind.isDynamic, held.count, held.bytes / bytesPerMegabyte);
+    writeLogLine("INFO", "liveResources kind=%s pool=%s usage=0x%lx count=%zu MB=%.1f", resourceKindNames[static_cast<size_t>(kind.kind)],
+      poolName(kind.pool), kind.usage, held.count, held.bytes / bytesPerMegabyte);
   }
   std::vector<std::pair<ResourceGroup, Held>> largest = groups;
   std::sort(largest.begin(), largest.end(), [](const auto& left, const auto& right) { return left.second.bytes > right.second.bytes; });
@@ -414,8 +403,8 @@ void writeDirect3D9Resources() {
     } else {
       snprintf(formatName, sizeof(formatName), "%lu", format);
     }
-    writeLogLine("INFO", "liveResourcesOfSize kind=%s pool=%s dynamic=%d format=%s width=%u height=%u count=%zu MB=%.1f",
-      resourceKindNames[static_cast<size_t>(group.kind)], poolName(group.pool), group.isDynamic, formatName, group.width, group.height,
+    writeLogLine("INFO", "liveResourcesOfSize kind=%s pool=%s usage=0x%lx format=%s width=%u height=%u count=%zu MB=%.1f",
+      resourceKindNames[static_cast<size_t>(group.kind)], poolName(group.pool), group.usage, formatName, group.width, group.height,
       held.count, held.bytes / bytesPerMegabyte);
   }
 }
