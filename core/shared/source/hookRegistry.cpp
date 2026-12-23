@@ -228,81 +228,218 @@ static const IMAGE_DATA_DIRECTORY& dataDirectory(HMODULE module, size_t entry) {
   return headers->OptionalHeader.DataDirectory[entry];
 }
 
-// A delay-loaded import is bound at its first call, through a table this hook does not patch.
-static void requireNoDelayLoad(HMODULE importingModule, const char* importedModuleName) {
-  const IMAGE_DATA_DIRECTORY& directory = dataDirectory(importingModule, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT);
+static bool isInside(HMODULE module, const void* address) {
+  const IMAGE_NT_HEADERS* const headers = atOffset<const IMAGE_NT_HEADERS>(module, atOffset<const IMAGE_DOS_HEADER>(module, 0)->e_lfanew);
+  const uintptr_t offset = reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(module);
+  return offset < headers->OptionalHeader.SizeOfImage;
+}
+
+// 0 when the module has no export of this name.
+static DWORD exportOrdinal(HMODULE module, const char* exportName) {
+  const IMAGE_DATA_DIRECTORY& directory = dataDirectory(module, IMAGE_DIRECTORY_ENTRY_EXPORT);
   if (directory.VirtualAddress == 0) {
-    return;
+    return 0;
   }
-  for (const IMAGE_DELAYLOAD_DESCRIPTOR* descriptor = atOffset<const IMAGE_DELAYLOAD_DESCRIPTOR>(importingModule,
-      directory.VirtualAddress); descriptor->DllNameRVA != 0; descriptor++) {
-    // Linkers older than Visual C++ 7 wrote addresses here instead of offsets from the module's base.
-    const char* const delayedModuleName = descriptor->Attributes.RvaBased
-      ? atOffset<const char>(importingModule, descriptor->DllNameRVA)
-      : reinterpret_cast<const char*>(static_cast<uintptr_t>(descriptor->DllNameRVA));
-    if (_stricmp(delayedModuleName, importedModuleName) == 0) {
-      fatalError("The game delay-loads %s, whose imports cannot be hooked", importedModuleName);
+  const IMAGE_EXPORT_DIRECTORY* const exports = atOffset<const IMAGE_EXPORT_DIRECTORY>(module, directory.VirtualAddress);
+  const DWORD* const names = atOffset<const DWORD>(module, exports->AddressOfNames);
+  const WORD* const indexes = atOffset<const WORD>(module, exports->AddressOfNameOrdinals);
+  for (DWORD index = 0; index < exports->NumberOfNames; index++) {
+    if (strcmp(atOffset<const char>(module, names[index]), exportName) == 0) {
+      return exports->Base + indexes[index];
+    }
+  }
+  return 0;
+}
+
+static HMODULE loadedModule(const char* moduleName) {
+  const HMODULE module = LoadLibraryA(moduleName);
+  if (module == nullptr) {
+    fatalError("%s, which the game imports from, could not be loaded (error %lu)", moduleName, GetLastError());
+  }
+  return module;
+}
+
+// One table of a module's imports from another. Linkers older than Visual C++ 7 wrote addresses instead of offsets into those
+// of delay-loaded imports.
+struct ImportTable {
+  const IMAGE_THUNK_DATA* names;
+  IMAGE_THUNK_DATA* addresses;
+  uintptr_t nameBase;
+  bool isDelayed;
+};
+
+// Which function a slot is for: by its name or number, or in a table without names by the address in it, as long as nobody
+// has replaced it.
+static bool isImportOf(const ImportTable& table, size_t index, const char* importedModuleName, const char* functionName) {
+  if (table.names == nullptr) {
+    return table.addresses[index].u1.Function == reinterpret_cast<uintptr_t>(resolveLoadedExport(importedModuleName, functionName));
+  }
+  const IMAGE_THUNK_DATA& name = table.names[index];
+  if (IMAGE_SNAP_BY_ORDINAL(name.u1.Ordinal)) {
+    return IMAGE_ORDINAL(name.u1.Ordinal) == exportOrdinal(loadedModule(importedModuleName), functionName);
+  }
+  return strcmp(reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(table.nameBase + static_cast<uintptr_t>(name.u1.AddressOfData))->Name,
+    functionName) == 0;
+}
+
+template <typename Visitor>
+static void visitImportSlots(const ImportTable& table, const char* importedModuleName, const char* functionName, const Visitor& visit) {
+  const IMAGE_THUNK_DATA* const end = table.names != nullptr ? table.names : table.addresses;
+  for (size_t index = 0; end[index].u1.AddressOfData != 0; index++) {
+    if (isImportOf(table, index, importedModuleName, functionName)) {
+      visit(reinterpret_cast<void**>(&table.addresses[index].u1.Function), table.isDelayed);
     }
   }
 }
 
-static void** findImportSlot(HMODULE importingModule, const char* importedModuleName, const char* functionName) {
-  const IMAGE_DATA_DIRECTORY& directory = dataDirectory(importingModule, IMAGE_DIRECTORY_ENTRY_IMPORT);
-  if (directory.VirtualAddress == 0) {
-    return nullptr;
-  }
-  void** slot = nullptr;
-  for (const IMAGE_IMPORT_DESCRIPTOR* descriptor = atOffset<const IMAGE_IMPORT_DESCRIPTOR>(importingModule,
-      directory.VirtualAddress); descriptor->Name != 0; descriptor++) {
-    if (_stricmp(atOffset<const char>(importingModule, descriptor->Name), importedModuleName) != 0) {
-      continue;
-    }
-    // The slots themselves hold addresses, which another plugin may already have replaced; only this table of
-    // names says which function a slot is for.
-    if (descriptor->OriginalFirstThunk == 0) {
-      fatalError("The game's imports from %s carry no names, so they cannot be hooked", importedModuleName);
-    }
-    const IMAGE_THUNK_DATA* name = atOffset<const IMAGE_THUNK_DATA>(importingModule, descriptor->OriginalFirstThunk);
-    IMAGE_THUNK_DATA* address = atOffset<IMAGE_THUNK_DATA>(importingModule, descriptor->FirstThunk);
-    for (; name->u1.AddressOfData != 0; name++, address++) {
-      if (IMAGE_SNAP_BY_ORDINAL(name->u1.Ordinal)) {
-        fatalError("The game imports from %s by ordinal, which cannot be hooked", importedModuleName);
+template <typename Visitor>
+static void forEachImportSlot(HMODULE importingModule, const char* importedModuleName, const char* functionName, const Visitor& visit) {
+  const uintptr_t moduleBase = reinterpret_cast<uintptr_t>(importingModule);
+  const IMAGE_DATA_DIRECTORY& imports = dataDirectory(importingModule, IMAGE_DIRECTORY_ENTRY_IMPORT);
+  if (imports.VirtualAddress != 0) {
+    for (const IMAGE_IMPORT_DESCRIPTOR* descriptor = atOffset<const IMAGE_IMPORT_DESCRIPTOR>(importingModule, imports.VirtualAddress);
+        descriptor->Name != 0; descriptor++) {
+      if (_stricmp(atOffset<const char>(importingModule, descriptor->Name), importedModuleName) == 0) {
+        const ImportTable table = { descriptor->OriginalFirstThunk == 0 ? nullptr
+          : atOffset<const IMAGE_THUNK_DATA>(importingModule, descriptor->OriginalFirstThunk),
+          atOffset<IMAGE_THUNK_DATA>(importingModule, descriptor->FirstThunk), moduleBase, false };
+        visitImportSlots(table, importedModuleName, functionName, visit);
       }
-      if (strcmp(atOffset<const IMAGE_IMPORT_BY_NAME>(importingModule, name->u1.AddressOfData)->Name, functionName) != 0) {
-        continue;
-      }
-      if (slot != nullptr) {
-        fatalError("The game imports %s from %s twice", functionName, importedModuleName);
-      }
-      slot = reinterpret_cast<void**>(&address->u1.Function);
     }
   }
-  return slot;
+  const IMAGE_DATA_DIRECTORY& delayed = dataDirectory(importingModule, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT);
+  if (delayed.VirtualAddress != 0) {
+    for (const IMAGE_DELAYLOAD_DESCRIPTOR* descriptor = atOffset<const IMAGE_DELAYLOAD_DESCRIPTOR>(importingModule, delayed.VirtualAddress);
+        descriptor->DllNameRVA != 0; descriptor++) {
+      const uintptr_t base = descriptor->Attributes.RvaBased ? moduleBase : 0;
+      if (_stricmp(reinterpret_cast<const char*>(base + descriptor->DllNameRVA), importedModuleName) == 0) {
+        const ImportTable table = { reinterpret_cast<const IMAGE_THUNK_DATA*>(base + descriptor->ImportNameTableRVA),
+          reinterpret_cast<IMAGE_THUNK_DATA*>(base + descriptor->ImportAddressTableRVA), base, true };
+        visitImportSlots(table, importedModuleName, functionName, visit);
+      }
+    }
+  }
+}
+
+static void replaceImport(const char* targetName, void** slot, void* replacement) {
+  DWORD previousProtection = 0;
+  if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &previousProtection)) {
+    fatalError("%s: could not unprotect the import table (error %lu)", targetName, GetLastError());
+  }
+  *slot = replacement;
+  DWORD ignoredProtection = 0;
+  if (!VirtualProtect(slot, sizeof(*slot), previousProtection, &ignoredProtection)) {
+    fatalError("%s: could not reprotect the import table (error %lu)", targetName, GetLastError());
+  }
+}
+
+// What the game gets when it asks GetProcAddress for a function whose import is hooked.
+struct HookedLookup {
+  char importedModuleName[targetNameCapacity];
+  char functionName[targetNameCapacity];
+  void* detour;
+  void** original;
+  bool isLogged;
+};
+
+static const size_t hookedLookupCapacity = 64;
+static HookedLookup hookedLookups[hookedLookupCapacity];
+static size_t hookedLookupCount = 0;
+static decltype(&GetProcAddress) originalGetProcAddress = nullptr;
+
+static bool isLookupOf(HMODULE module, const char* name, const char* importedModuleName, const char* functionName) {
+  const bool isByNumber = IS_INTRESOURCE(name);
+  if (!isByNumber && strcmp(name, functionName) != 0) {
+    return false;
+  }
+  return GetModuleHandleA(importedModuleName) == module
+    && (!isByNumber || exportOrdinal(module, functionName) == static_cast<DWORD>(reinterpret_cast<uintptr_t>(name)));
+}
+
+static FARPROC WINAPI getProcAddressDetour(HMODULE module, LPCSTR name) {
+  const FARPROC found = originalGetProcAddress(module, name);
+  if (found == nullptr || module == nullptr) {
+    return found;
+  }
+  // A packed program hands this on to the program it unpacks.
+  if (isLookupOf(module, name, "kernel32.dll", "GetProcAddress")) {
+    return reinterpret_cast<FARPROC>(&getProcAddressDetour);
+  }
+  AcquireSRWLockShared(&registryLock);
+  HookedLookup* lookup = nullptr;
+  for (size_t index = 0; index < hookedLookupCount && lookup == nullptr; index++) {
+    if (isLookupOf(module, name, hookedLookups[index].importedModuleName, hookedLookups[index].functionName)) {
+      lookup = &hookedLookups[index];
+    }
+  }
+  ReleaseSRWLockShared(&registryLock);
+  if (lookup == nullptr) {
+    return found;
+  }
+  InterlockedCompareExchangePointer(lookup->original, reinterpret_cast<void*>(found), nullptr);
+  if (!lookup->isLogged) {
+    lookup->isLogged = true;
+    writeLogLine("INFO", "importLookedUp target=%s!%s", lookup->importedModuleName, lookup->functionName);
+  }
+  return reinterpret_cast<FARPROC>(lookup->detour);
+}
+
+static void hookLookups(HMODULE importingModule) {
+  const char* const targetName = "import of kernel32!GetProcAddress";
+  forEachImportSlot(importingModule, "kernel32.dll", "GetProcAddress", [targetName](void** slot, bool) {
+    AcquireSRWLockShared(&registryLock);
+    const bool isHooked = findTarget(slot) != nullptr;
+    ReleaseSRWLockShared(&registryLock);
+    if (isHooked) {
+      return;
+    }
+    registerTarget(slot, targetName);
+    originalGetProcAddress = reinterpret_cast<decltype(&GetProcAddress)>(*slot);
+    replaceImport(targetName, slot, reinterpret_cast<void*>(&getProcAddressDetour));
+  });
+}
+
+static void rememberLookup(const char* importedModuleName, const char* functionName, void* detour, void** original) {
+  AcquireSRWLockExclusive(&registryLock);
+  bool isKnown = false;
+  for (size_t index = 0; index < hookedLookupCount; index++) {
+    isKnown = isKnown || (hookedLookups[index].detour == detour && strcmp(hookedLookups[index].functionName, functionName) == 0);
+  }
+  if (!isKnown) {
+    if (hookedLookupCount == hookedLookupCapacity) {
+      fatalError("Too many hooked imports; raise hookedLookupCapacity");
+    }
+    HookedLookup& lookup = hookedLookups[hookedLookupCount];
+    if (strcpy_s(lookup.importedModuleName, importedModuleName) != 0 || strcpy_s(lookup.functionName, functionName) != 0) {
+      fatalError("The name of %s!%s is too long", importedModuleName, functionName);
+    }
+    lookup.detour = detour;
+    lookup.original = original;
+    hookedLookupCount++;
+  }
+  ReleaseSRWLockExclusive(&registryLock);
 }
 
 bool installImportHook(HMODULE importingModule, const char* importedModuleName, const char* functionName, void* detour,
     void** original) {
   char targetName[targetNameCapacity];
   nameExport(targetName, "import of ", importedModuleName, functionName);
-  requireNoDelayLoad(importingModule, importedModuleName);
-  void** const slot = findImportSlot(importingModule, importedModuleName, functionName);
-  if (slot == nullptr) {
-    writeLogLine("INFO", "importAbsent target=%s", targetName);
-    return false;
-  }
-  registerTarget(slot, targetName);
-  DWORD previousProtection = 0;
-  if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &previousProtection)) {
-    fatalError("%s: could not unprotect the import table (error %lu)", targetName, GetLastError());
-  }
-  *original = *slot;
-  *slot = detour;
-  DWORD ignoredProtection = 0;
-  if (!VirtualProtect(slot, sizeof(*slot), previousProtection, &ignoredProtection)) {
-    fatalError("%s: could not reprotect the import table (error %lu)", targetName, GetLastError());
-  }
-  writeLogLine("INFO", "importHooked target=%s", targetName);
-  return true;
+  size_t slotCount = 0;
+  forEachImportSlot(importingModule, importedModuleName, functionName, [&](void** slot, bool isDelayed) {
+    registerTarget(slot, targetName);
+    // The slot of a delay-loaded import leads into the module itself until the first call.
+    *original = isDelayed && isInside(importingModule, *slot)
+      ? reinterpret_cast<void*>(GetProcAddress(loadedModule(importedModuleName), functionName)) : *slot;
+    if (*original == nullptr) {
+      fatalError("%s: %s does not export it (error %lu)", targetName, importedModuleName, GetLastError());
+    }
+    replaceImport(targetName, slot, detour);
+    slotCount++;
+  });
+  rememberLookup(importedModuleName, functionName, detour, original);
+  hookLookups(importingModule);
+  writeLogLine("INFO", "%s target=%s", slotCount == 0 ? "importAbsent" : "importHooked", targetName);
+  return slotCount != 0;
 }
 
 void patchCode(const char* patchName, void* address, const unsigned char* expected, const unsigned char* replacement, size_t size) {

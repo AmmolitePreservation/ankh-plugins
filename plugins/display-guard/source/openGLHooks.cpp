@@ -19,7 +19,8 @@ static RenderResolution renderResolution = RenderResolution::native;
 
 static BOOL WINAPI setPixelFormatDetour(HDC deviceContext, int format, const PIXELFORMATDESCRIPTOR* descriptor) {
   const BOOL result = originalSetPixelFormat(deviceContext, format, descriptor);
-  if (!result) {
+  const HWND window = WindowFromDC(deviceContext);
+  if (!result || !isMainWindow(window)) {
     return result;
   }
   if (renderResolution != RenderResolution::native) {
@@ -32,7 +33,7 @@ static BOOL WINAPI setPixelFormatDetour(HDC deviceContext, int format, const PIX
     fatalError("The display handler gives an empty picture (%ldx%ld)", native.cx, native.cy);
   }
   writeLogLine("INFO", "openGLPixelFormatSet format=%d width=%ld height=%ld", format, native.cx, native.cy);
-  adoptGameWindow(WindowFromDC(deviceContext), static_cast<UINT>(native.cx), static_cast<UINT>(native.cy), false);
+  adoptGameWindow(window, static_cast<UINT>(native.cx), static_cast<UINT>(native.cy), false);
   return result;
 }
 

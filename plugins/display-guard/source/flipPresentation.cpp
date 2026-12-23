@@ -25,6 +25,8 @@ GetPresentParametersFunction originalGetPresentParameters = nullptr;
 
 struct Canvas {
   IDirect3DDevice9* device = nullptr;
+  // The device's own, which it holds; the canvas stands in for that one's back buffer, not for those of chains the game makes.
+  IDirect3DSwapChain9* chain = nullptr;
   D3DPRESENT_PARAMETERS parameters = {};
   IDirect3DSurface9* surface = nullptr;
   IDirect3DSurface9* depth = nullptr;
@@ -37,6 +39,8 @@ struct Canvas {
 // A process has one game window and one device drawing into it; a device created after that one ends replaces it.
 Canvas canvas;
 thread_local bool isOwnCall = false;
+// What is let go of as a device ends releases it in turn.
+thread_local bool isEndingDevice = false;
 
 void requireResult(HRESULT result, const char* what) {
   if (FAILED(result)) {
@@ -70,23 +74,29 @@ void limitFrameQueue(IDirect3DDevice9* device) {
 // The device ends with the game's last reference, as if the canvas were not there.
 ULONG STDMETHODCALLTYPE releaseDetour(IDirect3DDevice9* device) {
   const ULONG left = originalRelease(device);
-  if (device != canvas.device || canvas.stateReferences == 0) {
+  const bool isCanvasDevice = device == canvas.device && canvas.stateReferences != 0;
+  const ULONG own = left == 0 || isEndingDevice ? 0 : managedPassageReferences(device) + (isCanvasDevice ? canvas.surfaceReferences + canvas.stateReferences : 0);
+  if (own == 0) {
     return left;
   }
-  const ULONG own = canvas.surfaceReferences + canvas.stateReferences + managedPassageReferences(device);
   if (left < own) {
     return left;
   }
   if (left > own) {
     return left - own;
   }
-  Canvas ending = canvas;
-  canvas = Canvas();
+  isEndingDevice = true;
+  Canvas ending;
+  if (isCanvasDevice) {
+    ending = canvas;
+    canvas = Canvas();
+  }
   releaseManagedPassages(device);
   letGo(ending.surface);
   letGo(ending.depth);
   letGo(ending.newDeviceState);
-  writeLogLine("INFO", "flipDeviceEnded");
+  isEndingDevice = false;
+  writeLogLine("INFO", "flipDeviceEnded isMain=%s", isCanvasDevice ? "true" : "false");
   return 0;
 }
 
@@ -109,7 +119,7 @@ HRESULT STDMETHODCALLTYPE getBackBufferDetour(IDirect3DDevice9* device, UINT cha
 
 HRESULT STDMETHODCALLTYPE getChainBufferDetour(IDirect3DSwapChain9* chain, UINT index, D3DBACKBUFFER_TYPE type,
     IDirect3DSurface9** surface) {
-  if (isOwnCall || canvas.surface == nullptr) {
+  if (isOwnCall || canvas.surface == nullptr || chain != canvas.chain) {
     return originalGetChainBuffer(chain, index, type, surface);
   }
   return giveCanvas(index, surface);
@@ -117,7 +127,7 @@ HRESULT STDMETHODCALLTYPE getChainBufferDetour(IDirect3DSwapChain9* chain, UINT 
 
 HRESULT STDMETHODCALLTYPE getPresentParametersDetour(IDirect3DSwapChain9* chain, D3DPRESENT_PARAMETERS* parameters) {
   const HRESULT result = originalGetPresentParameters(chain, parameters);
-  if (SUCCEEDED(result) && canvas.surface != nullptr) {
+  if (SUCCEEDED(result) && canvas.surface != nullptr && chain == canvas.chain) {
     *parameters = canvas.parameters;
   }
   return result;
@@ -165,6 +175,8 @@ void attachCanvas(IDirect3DDevice9* device, const D3DPRESENT_PARAMETERS& paramet
   }
   canvas.device = device;
   canvas.parameters = parameters;
+  requireResult(device->GetSwapChain(0, &canvas.chain), "GetSwapChain");
+  canvas.chain->Release();
   const ULONG before = referencesOf(device);
   const BOOL isLockable = (parameters.Flags & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER) != 0;
   requireResult(device->CreateRenderTarget(parameters.BackBufferWidth, parameters.BackBufferHeight, parameters.BackBufferFormat,

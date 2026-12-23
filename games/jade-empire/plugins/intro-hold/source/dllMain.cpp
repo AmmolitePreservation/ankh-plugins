@@ -22,7 +22,6 @@ static const char* const settingsFileName = "JadeEmpire.ini";
 static bool isLoaded = false;
 static volatile LONG isHolding = 0;
 static unsigned long framesHeld = 0;
-static CreateDeviceFunction originalCreateDevice = nullptr;
 static PresentFunction originalPresent = nullptr;
 static BinkOpenFunction originalBinkOpen = nullptr;
 
@@ -42,17 +41,8 @@ static void* WINAPI binkOpenDetour(const char* name, unsigned int flags) {
   return originalBinkOpen(name, flags);
 }
 
-static HRESULT STDMETHODCALLTYPE createDeviceDetour(IDirect3D9* direct3D, UINT adapter, D3DDEVTYPE deviceType,
-    HWND focusWindow, DWORD behaviorFlags, D3DPRESENT_PARAMETERS* parameters, IDirect3DDevice9** device) {
-  const HRESULT result = originalCreateDevice(direct3D, adapter, deviceType, focusWindow, behaviorFlags, parameters, device);
-  if (SUCCEEDED(result)) {
-    hookMethod("IDirect3DDevice9::Present", *device, devicePresentSlot, &presentDetour, &originalPresent);
-  }
-  return result;
-}
-
-static void onDirect3DCreated(IDirect3D9* direct3D) {
-  hookMethod("IDirect3D9::CreateDevice", direct3D, direct3DCreateDeviceSlot, &createDeviceDetour, &originalCreateDevice);
+static void onDeviceCreated(const CreatedDevice9& created) {
+  hookMethod("IDirect3DDevice9::Present", created.device, devicePresentSlot, &presentDetour, &originalPresent);
 }
 
 static void hookBink() {
@@ -97,7 +87,7 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
   }
   isHolding = 1;
   initializeHookRegistry();
-  whenDirect3D9IsCreated(&onDirect3DCreated);
+  whenDevice9IsCreated(&onDeviceCreated);
   whenModuleLoads("binkw32.dll", &hookBink);
   writeLogLine("INFO", "holding until=firstMovie");
   writeLogLine("INFO", "loadComplete");

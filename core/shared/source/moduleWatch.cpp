@@ -23,7 +23,7 @@ typedef NTSTATUS (NTAPI* LdrRegisterDllNotificationFunction)(ULONG flags, DllNot
 static const ULONG dllLoadedReason = 1;
 static const ULONG dllUnloadedReason = 2;
 static const size_t moduleNameCapacity = 64;
-static const LONG moduleWatchCapacity = 8;
+static const LONG moduleWatchCapacity = 16;
 
 // A pinned watch runs onLoad once and keeps the module; an unpinned one runs onLoad at each load and onUnload at each
 // unload, state saying whether the module is loaded.

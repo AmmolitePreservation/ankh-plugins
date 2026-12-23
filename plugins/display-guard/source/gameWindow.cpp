@@ -29,7 +29,6 @@ typedef BOOL (WINAPI* GetClientRectFunction)(HWND, RECT*);
 typedef BOOL (WINAPI* GetWindowRectFunction)(HWND, RECT*);
 typedef BOOL (WINAPI* ConvertPointFunction)(HWND, POINT*);
 typedef BOOL (WINAPI* SetForegroundWindowFunction)(HWND);
-typedef BOOL (WINAPI* ShowWindowFunction)(HWND, int);
 typedef int (WINAPI* GetSystemMetricsFunction)(int);
 typedef LONG (WINAPI* ChangeDisplaySettingsAFunction)(DEVMODEA*, DWORD);
 typedef LONG (WINAPI* ChangeDisplaySettingsWFunction)(DEVMODEW*, DWORD);
@@ -61,7 +60,6 @@ static GetWindowRectFunction originalGetWindowRect = nullptr;
 static ConvertPointFunction originalClientToScreen = nullptr;
 static ConvertPointFunction originalScreenToClient = nullptr;
 static SetForegroundWindowFunction originalSetForegroundWindow = nullptr;
-static ShowWindowFunction originalShowWindow = nullptr;
 static GetSystemMetricsFunction originalGetSystemMetrics = nullptr;
 static ChangeDisplaySettingsAFunction originalChangeDisplaySettingsA = nullptr;
 static ChangeDisplaySettingsWFunction originalChangeDisplaySettingsW = nullptr;
@@ -78,12 +76,23 @@ static bool isFrontPending = false;
 static UINT restoreMessage = 0;
 static UINT frontMessage = 0;
 static UINT placeMessage = 0;
+static UINT minimizeMessage = 0;
+static volatile bool hasShownFrame = false;
 // While a launcher's place is being taken: the game's size stays what it was, so it hears nothing of it. Some reset their
 // device for every size message.
 static bool isBeingPlaced = false;
 static volatile bool isSmallWindow = false;
 static SRWLOCK stateLock = SRWLOCK_INIT;
 static GameWindow gameWindow = {};
+
+// How the main window was before display-guard placed it.
+struct WindowAsMade {
+  LONG style;
+  LONG extendedStyle;
+  RECT rectangle;
+};
+
+static WindowAsMade windowAsMade = {};
 
 static GameWindow currentGame() {
   AcquireSRWLockShared(&stateLock);
@@ -94,6 +103,19 @@ static GameWindow currentGame() {
 
 static bool isGameWindow(HWND window) {
   return window != nullptr && window == currentGame().window;
+}
+
+bool isMainWindow(HWND window) {
+  const HWND current = currentGame().window;
+  if (current == nullptr || current == window || !hasShownFrame || !IsWindow(current) || !IsWindowVisible(current)) {
+    return true;
+  }
+  writeLogLine("INFO", "otherWindowLeftAlone window=%p", static_cast<void*>(window));
+  return false;
+}
+
+void noteFrameShown() {
+  hasShownFrame = true;
 }
 
 bool placeGameWindow(const RECT* rectangle, bool isSmall) {
@@ -255,6 +277,19 @@ static LRESULT CALLBACK gameWindowProcedure(HWND window, UINT message, WPARAM wo
     }
     return 0;
   }
+  if (message == minimizeMessage) {
+    ShowWindow(window, SW_SHOWMINNOACTIVE);
+    writeLogLine("INFO", "startupMinimized");
+    return 0;
+  }
+  // Whatever call shows the window comes by here before anything is seen of it: it is shown minimized instead.
+  if (message == WM_WINDOWPOSCHANGING && isStartupShowPending) {
+    WINDOWPOS* const change = reinterpret_cast<WINDOWPOS*>(longParameter);
+    if ((change->flags & SWP_SHOWWINDOW) != 0 && PostMessageA(window, minimizeMessage, 0, 0)) {
+      isStartupShowPending = false;
+      change->flags = (change->flags & ~static_cast<UINT>(SWP_SHOWWINDOW)) | SWP_NOACTIVATE;
+    }
+  }
   if (message == WM_MOUSEACTIVATE && isSmallWindow && !isGameInForeground()) {
     return MA_ACTIVATEANDEAT;
   }
@@ -295,43 +330,66 @@ static LRESULT CALLBACK gameWindowProcedure(HWND window, UINT message, WPARAM wo
   return result;
 }
 
-enum class Subclassing { done, secondWindow, failed };
+// Gives a window that turns out not to be the main one back as it was. Its own procedure is put back first: one of its threads
+// may be in display-guard's.
+static void leaveGameWindow() {
+  const GameWindow game = currentGame();
+  if (game.window == nullptr) {
+    return;
+  }
+  if (IsWindow(game.window)) {
+    const WindowLong procedure = reinterpret_cast<WindowLong>(game.procedure);
+    if (game.isUnicode) {
+      originalSetWindowLongW(game.window, GWLP_WNDPROC, procedure);
+    } else {
+      originalSetWindowLongA(game.window, GWLP_WNDPROC, procedure);
+    }
+    SetWindowLongA(game.window, GWL_STYLE, windowAsMade.style | (GetWindowLongA(game.window, GWL_STYLE) & WS_VISIBLE));
+    SetWindowLongA(game.window, GWL_EXSTYLE, windowAsMade.extendedStyle);
+    const RECT& made = windowAsMade.rectangle;
+    SetWindowPos(game.window, nullptr, made.left, made.top, made.right - made.left, made.bottom - made.top,
+      SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+    writeLogLine("INFO", "gameWindowLeft window=%p hasShownFrame=%s", static_cast<void*>(game.window), hasShownFrame ? "true" : "false");
+  }
+  AcquireSRWLockExclusive(&stateLock);
+  gameWindow = {};
+  ReleaseSRWLockExclusive(&stateLock);
+  hasShownFrame = false;
+}
 
 // The procedure is replaced under the lock, so the window's thread cannot run the new one before the old one is
 // stored. Nothing fatal happens under it: the fatal message box pumps messages into the window procedure.
-static Subclassing subclassGameWindow(HWND window, DWORD* error) {
-  Subclassing outcome = Subclassing::done;
+static void subclassGameWindow(HWND window) {
+  DWORD error = 0;
   AcquireSRWLockExclusive(&stateLock);
-  if (gameWindow.window != nullptr && IsWindow(gameWindow.window)) {
-    outcome = Subclassing::secondWindow;
+  const bool isUnicode = IsWindowUnicode(window) != FALSE;
+  const WindowLong replacement = reinterpret_cast<WindowLong>(&gameWindowProcedure);
+  const WindowLong previous = isUnicode ? originalSetWindowLongW(window, GWLP_WNDPROC, replacement)
+    : originalSetWindowLongA(window, GWLP_WNDPROC, replacement);
+  if (previous == 0) {
+    error = GetLastError();
   } else {
-    const bool isUnicode = IsWindowUnicode(window) != FALSE;
-    const WindowLong replacement = reinterpret_cast<WindowLong>(&gameWindowProcedure);
-    const WindowLong previous = isUnicode ? originalSetWindowLongW(window, GWLP_WNDPROC, replacement)
-      : originalSetWindowLongA(window, GWLP_WNDPROC, replacement);
-    if (previous == 0) {
-      *error = GetLastError();
-      outcome = Subclassing::failed;
-    } else {
-      gameWindow = { window, reinterpret_cast<WNDPROC>(previous), isUnicode, 0, 0 };
-      isRestorePending = false;
-    }
+    gameWindow = { window, reinterpret_cast<WNDPROC>(previous), isUnicode, 0, 0 };
+    isRestorePending = false;
   }
   ReleaseSRWLockExclusive(&stateLock);
-  return outcome;
+  if (previous == 0) {
+    fatalError("Replacing the game window's procedure failed (error %lu)", error);
+  }
 }
 
-static void logAdoption(HWND window) {
-  RECT rectangle = {};
+static void noteWindowAsMade(HWND window) {
+  RECT& rectangle = windowAsMade.rectangle;
   if (!GetWindowRect(window, &rectangle)) {
     fatalError("GetWindowRect failed for the game's window (error %lu)", GetLastError());
   }
+  windowAsMade.style = GetWindowLongA(window, GWL_STYLE);
+  windowAsMade.extendedStyle = GetWindowLongA(window, GWL_EXSTYLE);
   writeLogLine("INFO",
     "gameWindowAdopted window=%p unicode=%s style=0x%08lX extendedStyle=0x%08lX left=%ld top=%ld width=%ld height=%ld visible=%s",
     static_cast<void*>(window), IsWindowUnicode(window) ? "true" : "false",
-    static_cast<unsigned long>(GetWindowLongA(window, GWL_STYLE)), static_cast<unsigned long>(GetWindowLongA(window, GWL_EXSTYLE)),
-    rectangle.left, rectangle.top, rectangle.right - rectangle.left, rectangle.bottom - rectangle.top,
-    IsWindowVisible(window) ? "true" : "false");
+    static_cast<unsigned long>(windowAsMade.style), static_cast<unsigned long>(windowAsMade.extendedStyle), rectangle.left,
+    rectangle.top, rectangle.right - rectangle.left, rectangle.bottom - rectangle.top, IsWindowVisible(window) ? "true" : "false");
 }
 
 // Test and multi-client launchers start a game without activating it, as Windows' show command says.
@@ -355,6 +413,26 @@ static bool isStartedWithoutActivation() {
   }
 }
 
+// A game's window calls come from its executable or from a library of its own; a packed game's executable imports none of them
+// itself, so what has been hooked or looked up says so only once the game has a window.
+static void requireWindowCalls() {
+  requireWindowModules();
+  void* const originals[] = {
+    reinterpret_cast<void*>(originalChangeDisplaySettingsA), reinterpret_cast<void*>(originalChangeDisplaySettingsW),
+    reinterpret_cast<void*>(originalChangeDisplaySettingsExA), reinterpret_cast<void*>(originalChangeDisplaySettingsExW),
+    reinterpret_cast<void*>(originalSetWindowPos), reinterpret_cast<void*>(originalMoveWindow), reinterpret_cast<void*>(originalGetClientRect),
+    reinterpret_cast<void*>(originalGetWindowRect), reinterpret_cast<void*>(originalClientToScreen),
+    reinterpret_cast<void*>(originalScreenToClient), reinterpret_cast<void*>(originalSetForegroundWindow),
+  };
+  for (void* const original : originals) {
+    if (original != nullptr) {
+      return;
+    }
+  }
+  fatalError("Neither the game's executable nor a library in display-guard.cfg's windowModules calls a window function display-guard "
+    "changes: name the game's library that makes its window calls in windowModules");
+}
+
 void adoptGameWindow(HWND window, UINT backBufferWidth, UINT backBufferHeight, bool isFullscreenRequested) {
   if (window == nullptr) {
     fatalError("The game draws into no window");
@@ -364,15 +442,10 @@ void adoptGameWindow(HWND window, UINT backBufferWidth, UINT backBufferHeight, b
     if ((GetWindowLongA(window, GWL_STYLE) & WS_CHILD) != 0) {
       fatalError("The game draws into a child window, which display-guard cannot place");
     }
-    DWORD error = 0;
-    const Subclassing outcome = subclassGameWindow(window, &error);
-    if (outcome == Subclassing::secondWindow) {
-      fatalError("The game draws into a second window while its first one still exists");
-    }
-    if (outcome == Subclassing::failed) {
-      fatalError("Replacing the game window's procedure failed (error %lu)", error);
-    }
-    logAdoption(window);
+    requireWindowCalls();
+    leaveGameWindow();
+    noteWindowAsMade(window);
+    subclassGameWindow(window);
   }
   setGameBackBuffer(window, backBufferWidth, backBufferHeight);
   if (!isNew) {
@@ -585,15 +658,6 @@ static BOOL WINAPI setForegroundWindowDetour(HWND window) {
   return FALSE;
 }
 
-static BOOL WINAPI showWindowDetour(HWND window, int command) {
-  if (!isStartupShowPending || command == SW_HIDE || !isGameWindow(window)) {
-    return originalShowWindow(window, command);
-  }
-  isStartupShowPending = false;
-  writeLogLine("INFO", "startupMinimized");
-  return originalShowWindow(window, SW_SHOWMINNOACTIVE);
-}
-
 // Mode enumeration and testing stay real. Applying a mode belongs to Windows, not a borderless game: neither startup
 // nor Alt+Tab should change the desktop's mode.
 static bool isModeChangeIgnored(DWORD flags, DWORD width, DWORD height) {
@@ -640,7 +704,8 @@ void installGameWindowHooks(const Configuration& configuration) {
   restoreMessage = RegisterWindowMessageA("ankh-plugins.display-guard.restoreBorderless");
   frontMessage = RegisterWindowMessageA("ankh-plugins.display-guard.bringToFront");
   placeMessage = RegisterWindowMessageA("ankh-plugins.display-guard.place");
-  if (restoreMessage == 0 || frontMessage == 0 || placeMessage == 0) {
+  minimizeMessage = RegisterWindowMessageA("ankh-plugins.display-guard.minimize");
+  if (restoreMessage == 0 || frontMessage == 0 || placeMessage == 0 || minimizeMessage == 0) {
     fatalError("RegisterWindowMessageA failed (error %lu)", GetLastError());
   }
   installExportHook("user32.dll", windowLongName("SetWindowLong") "A", reinterpret_cast<void*>(&setWindowLongADetour),
@@ -651,24 +716,16 @@ void installGameWindowHooks(const Configuration& configuration) {
     reinterpret_cast<void**>(&originalGetWindowLongA));
   installExportHook("user32.dll", windowLongName("GetWindowLong") "W", reinterpret_cast<void*>(&getWindowLongWDetour),
     reinterpret_cast<void**>(&originalGetWindowLongW));
-  unsigned hookedCount = 0;
-  if (configuration.startMinimized) {
-    hookedCount += hookUser32("ShowWindow", &showWindowDetour, &originalShowWindow);
-  }
-  hookedCount += hookUser32("ChangeDisplaySettingsA", &changeDisplaySettingsADetour, &originalChangeDisplaySettingsA);
-  hookedCount += hookUser32("ChangeDisplaySettingsW", &changeDisplaySettingsWDetour, &originalChangeDisplaySettingsW);
-  hookedCount += hookUser32("ChangeDisplaySettingsExA", &changeDisplaySettingsExADetour, &originalChangeDisplaySettingsExA);
-  hookedCount += hookUser32("ChangeDisplaySettingsExW", &changeDisplaySettingsExWDetour, &originalChangeDisplaySettingsExW);
-  hookedCount += hookUser32("SetWindowPos", &setWindowPosDetour, &originalSetWindowPos);
-  hookedCount += hookUser32("MoveWindow", &moveWindowDetour, &originalMoveWindow);
+  hookUser32("ChangeDisplaySettingsA", &changeDisplaySettingsADetour, &originalChangeDisplaySettingsA);
+  hookUser32("ChangeDisplaySettingsW", &changeDisplaySettingsWDetour, &originalChangeDisplaySettingsW);
+  hookUser32("ChangeDisplaySettingsExA", &changeDisplaySettingsExADetour, &originalChangeDisplaySettingsExA);
+  hookUser32("ChangeDisplaySettingsExW", &changeDisplaySettingsExWDetour, &originalChangeDisplaySettingsExW);
+  hookUser32("SetWindowPos", &setWindowPosDetour, &originalSetWindowPos);
+  hookUser32("MoveWindow", &moveWindowDetour, &originalMoveWindow);
   hookUser32("GetSystemMetrics", &getSystemMetricsDetour, &originalGetSystemMetrics);
-  hookedCount += hookUser32("GetClientRect", &getClientRectDetour, &originalGetClientRect);
-  hookedCount += hookUser32("GetWindowRect", &getWindowRectDetour, &originalGetWindowRect);
-  hookedCount += hookUser32("ClientToScreen", &clientToScreenDetour, &originalClientToScreen);
-  hookedCount += hookUser32("ScreenToClient", &screenToClientDetour, &originalScreenToClient);
-  hookedCount += hookUser32("SetForegroundWindow", &setForegroundWindowDetour, &originalSetForegroundWindow);
-  if (hookedCount == 0) {
-    fatalError("Neither the game's executable nor a library in display-guard.cfg's windowModules imports a window function "
-      "display-guard changes: name the game's library that makes its window calls in windowModules");
-  }
+  hookUser32("GetClientRect", &getClientRectDetour, &originalGetClientRect);
+  hookUser32("GetWindowRect", &getWindowRectDetour, &originalGetWindowRect);
+  hookUser32("ClientToScreen", &clientToScreenDetour, &originalClientToScreen);
+  hookUser32("ScreenToClient", &screenToClientDetour, &originalScreenToClient);
+  hookUser32("SetForegroundWindow", &setForegroundWindowDetour, &originalSetForegroundWindow);
 }

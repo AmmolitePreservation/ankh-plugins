@@ -75,7 +75,6 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
     configuration.startMinimized ? "true" : "false", configuration.releaseInput ? "true" : "false",
     configuration.confineCursor ? "true" : "false");
   writeLogLine("INFO", "windowModulesConfigured count=%zu", configuration.windowModules.size());
-  setWindowModules(configuration.windowModules);
   const RECT target = monitorRectangle(configuration.monitor);
   writeLogLine("INFO", "monitorSelected monitor=%s left=%ld top=%ld width=%ld height=%ld", configuration.monitor.c_str(),
     target.left, target.top, target.right - target.left, target.bottom - target.top);
@@ -93,6 +92,7 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
   installOpenGLPresenter();
   installInputHooks(configuration);
   installGammaHooks();
+  hookWindowModules(configuration.windowModules);
   host->registerCommand("place", &placeCommand);
   writeLogLine("INFO", "loadComplete");
   return 0;

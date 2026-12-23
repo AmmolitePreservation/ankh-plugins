@@ -52,9 +52,6 @@ typedef HRESULT (STDMETHODCALLTYPE* DrawPrimitiveUPFunction)(IDirect3DDevice9*, 
 typedef HRESULT (STDMETHODCALLTYPE* DrawIndexedPrimitiveUPFunction)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT, UINT,
   const void*, D3DFORMAT, const void*, UINT);
 
-CreateDeviceFunction originalCreateDevice = nullptr;
-PresentFunction originalPresent = nullptr;
-SwapChainPresentFunction originalSwapChainPresent = nullptr;
 CreateTextureFunction originalCreateTexture = nullptr;
 CreateVolumeTextureFunction originalCreateVolumeTexture = nullptr;
 CreateCubeTextureFunction originalCreateCubeTexture = nullptr;
@@ -67,7 +64,6 @@ DrawPrimitiveFunction originalDrawPrimitive = nullptr;
 DrawIndexedPrimitiveFunction originalDrawIndexedPrimitive = nullptr;
 DrawPrimitiveUPFunction originalDrawPrimitiveUP = nullptr;
 DrawIndexedPrimitiveUPFunction originalDrawIndexedPrimitiveUP = nullptr;
-thread_local unsigned presentDepth = 0;
 
 // Under this key a resource holds a LiveResource, which Direct3D lets go of when the resource ends.
 const GUID liveResourceKey = { 0x9a7c2f51, 0x3b0e, 0x4d7e, { 0x8f, 0x11, 0x5c, 0x62, 0x0b, 0x7e, 0x43, 0xa9 } };
@@ -202,28 +198,6 @@ const char* poolName(D3DPOOL pool) {
   return pool == D3DPOOL_DEFAULT ? "default" : pool == D3DPOOL_MANAGED ? "managed" : pool == D3DPOOL_SYSTEMMEM ? "systemMemory" : "scratch";
 }
 
-HRESULT STDMETHODCALLTYPE presentDetour(IDirect3DDevice9* device, const RECT* source, const RECT* destination, HWND window,
-    const RGNDATA* dirtyRegion) {
-  if (presentDepth == 0) {
-    countFrame();
-  }
-  presentDepth++;
-  const HRESULT result = originalPresent(device, source, destination, window, dirtyRegion);
-  presentDepth--;
-  return result;
-}
-
-HRESULT STDMETHODCALLTYPE swapChainPresentDetour(IDirect3DSwapChain9* swapChain, const RECT* source, const RECT* destination,
-    HWND window, const RGNDATA* dirtyRegion, DWORD flags) {
-  if (presentDepth == 0) {
-    countFrame();
-  }
-  presentDepth++;
-  const HRESULT result = originalSwapChainPresent(swapChain, source, destination, window, dirtyRegion, flags);
-  presentDepth--;
-  return result;
-}
-
 HRESULT STDMETHODCALLTYPE createTextureDetour(IDirect3DDevice9* device, UINT width, UINT height, UINT levels, DWORD usage,
     D3DFORMAT format, D3DPOOL pool, IDirect3DTexture9** texture, HANDLE* shared) {
   const HRESULT result = originalCreateTexture(device, width, height, levels, usage, format, pool, texture, shared);
@@ -321,43 +295,34 @@ HRESULT STDMETHODCALLTYPE drawIndexedPrimitiveUPDetour(IDirect3DDevice9* device,
   return originalDrawIndexedPrimitiveUP(device, type, minimumIndex, vertexCount, count, indices, indexFormat, vertices, stride);
 }
 
-HRESULT STDMETHODCALLTYPE createDeviceDetour(IDirect3D9* direct3D, UINT adapter, D3DDEVTYPE type, HWND window, DWORD behavior,
-    D3DPRESENT_PARAMETERS* parameters, IDirect3DDevice9** device) {
-  const HRESULT result = originalCreateDevice(direct3D, adapter, type, window, behavior, parameters, device);
-  if (SUCCEEDED(result) && device != nullptr && *device != nullptr) {
-    IDirect3DDevice9* created = *device;
-    queueHooks();
-    hookPresents(created, &presentDetour, &originalPresent, &swapChainPresentDetour, &originalSwapChainPresent);
-    hookMethod("IDirect3DDevice9::CreateTexture", created, createTextureSlot, &createTextureDetour, &originalCreateTexture);
-    hookMethod("IDirect3DDevice9::CreateVolumeTexture", created, createVolumeTextureSlot, &createVolumeTextureDetour,
-      &originalCreateVolumeTexture);
-    hookMethod("IDirect3DDevice9::CreateCubeTexture", created, createCubeTextureSlot, &createCubeTextureDetour,
-      &originalCreateCubeTexture);
-    hookMethod("IDirect3DDevice9::CreateVertexBuffer", created, createVertexBufferSlot, &createVertexBufferDetour,
-      &originalCreateVertexBuffer);
-    hookMethod("IDirect3DDevice9::CreateIndexBuffer", created, createIndexBufferSlot, &createIndexBufferDetour,
-      &originalCreateIndexBuffer);
-    hookMethod("IDirect3DDevice9::CreateRenderTarget", created, createRenderTargetSlot, &createRenderTargetDetour,
-      &originalCreateRenderTarget);
-    hookMethod("IDirect3DDevice9::CreateDepthStencilSurface", created, createDepthStencilSurfaceSlot,
-      &createDepthStencilSurfaceDetour, &originalCreateDepthStencilSurface);
-    hookMethod("IDirect3DDevice9::CreateOffscreenPlainSurface", created, createOffscreenPlainSurfaceSlot,
-      &createOffscreenPlainSurfaceDetour, &originalCreateOffscreenPlainSurface);
-    hookMethod("IDirect3DDevice9::DrawPrimitive", created, drawPrimitiveSlot, &drawPrimitiveDetour, &originalDrawPrimitive);
-    hookMethod("IDirect3DDevice9::DrawIndexedPrimitive", created, drawIndexedPrimitiveSlot, &drawIndexedPrimitiveDetour,
-      &originalDrawIndexedPrimitive);
-    hookMethod("IDirect3DDevice9::DrawPrimitiveUP", created, drawPrimitiveUPSlot, &drawPrimitiveUPDetour,
-      &originalDrawPrimitiveUP);
-    hookMethod("IDirect3DDevice9::DrawIndexedPrimitiveUP", created, drawIndexedPrimitiveUPSlot, &drawIndexedPrimitiveUPDetour,
-      &originalDrawIndexedPrimitiveUP);
-    applyQueuedHooks();
-    writeLogLine("INFO", "direct3D9Hooked creationsCountAsUploads=1");
-  }
-  return result;
-}
-
-void onDirect3DCreated(IDirect3D9* direct3D) {
-  hookMethod("IDirect3D9::CreateDevice", direct3D, direct3DCreateDeviceSlot, &createDeviceDetour, &originalCreateDevice);
+void onDeviceCreated(const CreatedDevice9& createdDevice) {
+  IDirect3DDevice9* const created = createdDevice.device;
+  queueHooks();
+  followFrames(created, { [](IDirect3DDevice9*) { countFrame(); }, nullptr });
+  hookMethod("IDirect3DDevice9::CreateTexture", created, createTextureSlot, &createTextureDetour, &originalCreateTexture);
+  hookMethod("IDirect3DDevice9::CreateVolumeTexture", created, createVolumeTextureSlot, &createVolumeTextureDetour,
+    &originalCreateVolumeTexture);
+  hookMethod("IDirect3DDevice9::CreateCubeTexture", created, createCubeTextureSlot, &createCubeTextureDetour,
+    &originalCreateCubeTexture);
+  hookMethod("IDirect3DDevice9::CreateVertexBuffer", created, createVertexBufferSlot, &createVertexBufferDetour,
+    &originalCreateVertexBuffer);
+  hookMethod("IDirect3DDevice9::CreateIndexBuffer", created, createIndexBufferSlot, &createIndexBufferDetour,
+    &originalCreateIndexBuffer);
+  hookMethod("IDirect3DDevice9::CreateRenderTarget", created, createRenderTargetSlot, &createRenderTargetDetour,
+    &originalCreateRenderTarget);
+  hookMethod("IDirect3DDevice9::CreateDepthStencilSurface", created, createDepthStencilSurfaceSlot,
+    &createDepthStencilSurfaceDetour, &originalCreateDepthStencilSurface);
+  hookMethod("IDirect3DDevice9::CreateOffscreenPlainSurface", created, createOffscreenPlainSurfaceSlot,
+    &createOffscreenPlainSurfaceDetour, &originalCreateOffscreenPlainSurface);
+  hookMethod("IDirect3DDevice9::DrawPrimitive", created, drawPrimitiveSlot, &drawPrimitiveDetour, &originalDrawPrimitive);
+  hookMethod("IDirect3DDevice9::DrawIndexedPrimitive", created, drawIndexedPrimitiveSlot, &drawIndexedPrimitiveDetour,
+    &originalDrawIndexedPrimitive);
+  hookMethod("IDirect3DDevice9::DrawPrimitiveUP", created, drawPrimitiveUPSlot, &drawPrimitiveUPDetour,
+    &originalDrawPrimitiveUP);
+  hookMethod("IDirect3DDevice9::DrawIndexedPrimitiveUP", created, drawIndexedPrimitiveUPSlot, &drawIndexedPrimitiveUPDetour,
+    &originalDrawIndexedPrimitiveUP);
+  applyQueuedHooks();
+  writeLogLine("INFO", "direct3D9Hooked creationsCountAsUploads=1");
 }
 
 }
@@ -410,5 +375,5 @@ void writeDirect3D9Resources() {
 }
 
 void installDirect3D9Report() {
-  whenDirect3D9IsCreated(&onDirect3DCreated);
+  whenDevice9IsCreated(&onDeviceCreated);
 }

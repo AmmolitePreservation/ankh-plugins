@@ -15,35 +15,57 @@
 
 typedef HRESULT (STDMETHODCALLTYPE* CreateSwapChainFunction)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*, IDirect3DSwapChain9**);
 typedef HRESULT (STDMETHODCALLTYPE* ResetFunction)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+typedef HRESULT (STDMETHODCALLTYPE* ResetExFunction)(IDirect3DDevice9Ex*, D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*);
 
 static CreateDeviceFunction originalCreateDevice = nullptr;
+static CreateDeviceExFunction originalCreateDeviceEx = nullptr;
 static CreateSwapChainFunction originalCreateAdditionalSwapChain = nullptr;
 static ResetFunction originalReset = nullptr;
+static ResetExFunction originalResetEx = nullptr;
 static PresentFunction originalPresent = nullptr;
+static PresentExFunction originalPresentEx = nullptr;
 static SwapChainPresentFunction originalSwapChainPresent = nullptr;
 
 static std::string monitor;
 static RenderResolution renderResolution = RenderResolution::native;
 static Presentation presentation = Presentation::copy;
+// The device that draws into the game's main window. Others are left alone.
+static IDirect3DDevice9* gameDevice = nullptr;
 static HWND focusWindow = nullptr;
 static RECT presentedPicture = {};
 static UINT presentedWidth = 0;
 static UINT presentedHeight = 0;
 static thread_local unsigned presentDepth = 0;
+// One way to make or reset a device may use the other. A device without a picture (D3DDEVTYPE_NULLREF) passes unchanged.
+static thread_local unsigned creationDepth = 0;
+static thread_local unsigned resetDepth = 0;
 static SIZE requestedSize = {};
 
-// The game's request, made windowed: the back buffer keeps its size and takes the desktop's format, as a
-// windowed device must, and fullscreen-only settings are cleared. The copy swap effect is the one Present
-// accepts a destination rectangle with, which the letterbox needs.
-static D3DPRESENT_PARAMETERS windowedParameters(const D3DPRESENT_PARAMETERS& requested) {
+// The game's request, made windowed: the back buffer keeps its size and takes the desktop's format, as a windowed device
+// must, and fullscreen-only settings are cleared.
+static D3DPRESENT_PARAMETERS withoutFullscreen(const D3DPRESENT_PARAMETERS& requested) {
   D3DPRESENT_PARAMETERS applied = requested;
+  if (requested.Windowed) {
+    return applied;
+  }
   applied.Windowed = TRUE;
+  applied.BackBufferFormat = D3DFMT_UNKNOWN;
+  applied.FullScreen_RefreshRateInHz = 0;
+  const UINT fullscreenIntervals = D3DPRESENT_INTERVAL_TWO | D3DPRESENT_INTERVAL_THREE | D3DPRESENT_INTERVAL_FOUR;
+  if (requested.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE && (requested.PresentationInterval & fullscreenIntervals) != 0) {
+    applied.PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+  }
+  return applied;
+}
+
+// The copy swap effect is the one Present accepts a destination rectangle with, which the letterbox needs.
+static D3DPRESENT_PARAMETERS windowedParameters(const D3DPRESENT_PARAMETERS& requested) {
+  D3DPRESENT_PARAMETERS applied = withoutFullscreen(requested);
   applied.BackBufferFormat = D3DFMT_UNKNOWN;
   applied.BackBufferCount = 1;
   applied.SwapEffect = D3DSWAPEFFECT_COPY;
   applied.MultiSampleType = D3DMULTISAMPLE_NONE;
   applied.MultiSampleQuality = 0;
-  applied.FullScreen_RefreshRateInHz = 0;
   const RECT target = monitorRectangle(monitor);
   const SIZE native = nativeBackBufferSize(target.right - target.left, target.bottom - target.top);
   if (native.cx <= 0 || native.cy <= 0) {
@@ -97,8 +119,8 @@ static void logParameters(const char* event, const D3DPRESENT_PARAMETERS& reques
     applied.BackBufferWidth, applied.BackBufferHeight, requested.FullScreen_RefreshRateInHz, requested.PresentationInterval);
 }
 
-static HWND presentWindow(const D3DPRESENT_PARAMETERS& parameters) {
-  return parameters.hDeviceWindow != nullptr ? parameters.hDeviceWindow : focusWindow;
+static HWND windowOf(const D3DPRESENT_PARAMETERS& parameters, HWND focus) {
+  return parameters.hDeviceWindow != nullptr ? parameters.hDeviceWindow : focus;
 }
 
 // A size change is asked for once, with the message a resized window sends; the game resizes its device when it handles
@@ -160,7 +182,8 @@ static HRESULT flip(IDirect3DDevice9* device, const RECT* source, const RECT* pi
   UINT width = 0;
   UINT height = 0;
   if (!gameBackBuffer(&window, &width, &height) || (overrideWindow != nullptr && overrideWindow != window)) {
-    fatalError("Flip presentation: the game presents into another window than its own");
+    fatalError("The game presents into another window than its own, which presentation=flip does not do. Set presentation=copy in "
+      "display-guard.cfg.");
   }
   logManagedTotals();
   RECT client = {};
@@ -207,42 +230,56 @@ static const RECT* letterboxedDestination(HWND overrideWindow, RECT* picture) {
   return picture;
 }
 
-static HRESULT STDMETHODCALLTYPE presentDetour(IDirect3DDevice9* device, const RECT* source, const RECT* destination,
-    HWND overrideWindow, const RGNDATA* dirtyRegion) {
-  if (presentDepth != 0) {
-    return originalPresent(device, source, destination, overrideWindow, dirtyRegion);
+// Shows the frame its way, with present for a frame copied to a destination. A frame of another window's goes as it is.
+template <typename Present>
+static HRESULT presentFrame(IDirect3DDevice9* device, bool isMain, const RECT* source, const RECT* destination, HWND overrideWindow,
+    const Present& present) {
+  if (presentDepth != 0 || !isMain) {
+    return present(destination);
   }
   RECT picture = {};
   const RECT* const letterboxed = letterboxedDestination(overrideWindow, &picture);
   presentDepth++;
   const HRESULT result = presentation == Presentation::flip ? flip(device, source, letterboxed, overrideWindow)
-    : originalPresent(device, source, letterboxed != nullptr ? letterboxed : destination, overrideWindow, dirtyRegion);
+    : present(letterboxed != nullptr ? letterboxed : destination);
   presentDepth--;
+  noteFrameShown();
   return result;
 }
 
-// A game can present through the device's swap chain rather than the device.
+static HRESULT STDMETHODCALLTYPE presentDetour(IDirect3DDevice9* device, const RECT* source, const RECT* destination,
+    HWND overrideWindow, const RGNDATA* dirtyRegion) {
+  return presentFrame(device, device == gameDevice, source, destination, overrideWindow, [&](const RECT* to) {
+    return originalPresent(device, source, to, overrideWindow, dirtyRegion); });
+}
+
+static HRESULT STDMETHODCALLTYPE presentExDetour(IDirect3DDevice9Ex* device, const RECT* source, const RECT* destination,
+    HWND overrideWindow, const RGNDATA* dirtyRegion, DWORD flags) {
+  // Only a flip chain of the game's own could do these.
+  const DWORD flipFlags = D3DPRESENT_FORCEIMMEDIATE | D3DPRESENT_DONOTFLIP | D3DPRESENT_FLIPRESTART;
+  const bool isMain = device == gameDevice;
+  return presentFrame(device, isMain, source, destination, overrideWindow, [&](const RECT* to) {
+    return originalPresentEx(device, source, to, overrideWindow, dirtyRegion, isMain ? flags & ~flipFlags : flags); });
+}
+
+// A game can present through the device's swap chain rather than the device, and through swap chains it makes for other windows.
 static HRESULT STDMETHODCALLTYPE swapChainPresentDetour(IDirect3DSwapChain9* swapChain, const RECT* source,
     const RECT* destination, HWND overrideWindow, const RGNDATA* dirtyRegion, DWORD flags) {
-  if (presentDepth != 0) {
-    return originalSwapChainPresent(swapChain, source, destination, overrideWindow, dirtyRegion, flags);
+  IDirect3DDevice9* device = nullptr;
+  D3DPRESENT_PARAMETERS parameters = {};
+  if (presentDepth == 0 && (FAILED(swapChain->GetDevice(&device)) || FAILED(swapChain->GetPresentParameters(&parameters)))) {
+    fatalError("A swap chain of the game's tells nothing of its device or window");
   }
-  RECT picture = {};
-  const RECT* const letterboxed = letterboxedDestination(overrideWindow, &picture);
-  presentDepth++;
-  HRESULT result = D3D_OK;
-  if (presentation == Presentation::flip) {
-    IDirect3DDevice9* device = nullptr;
-    result = swapChain->GetDevice(&device);
-    if (SUCCEEDED(result)) {
-      result = flip(device, source, letterboxed, overrideWindow);
-      device->Release();
-    }
-  } else {
-    result = originalSwapChainPresent(swapChain, source, letterboxed != nullptr ? letterboxed : destination, overrideWindow,
-      dirtyRegion, flags);
+  HWND window = nullptr;
+  UINT width = 0;
+  UINT height = 0;
+  const bool isMain = device != nullptr && device == gameDevice && gameBackBuffer(&window, &width, &height)
+    && windowOf(parameters, focusWindow) == window;
+  const HRESULT result = presentFrame(device, isMain, source, destination, overrideWindow, [&](const RECT* to) {
+    return originalSwapChainPresent(swapChain, source, to, overrideWindow, dirtyRegion, flags); });
+  if (device != nullptr) {
+    device->Release();
   }
-  presentDepth--;
   return result;
 }
 
@@ -254,21 +291,49 @@ static void acceptParameters(IDirect3DDevice9* device, const AppliedParameters& 
   }
 }
 
-static HRESULT STDMETHODCALLTYPE resetDetour(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* parameters) {
-  if (parameters == nullptr) {
-    return originalReset(device, parameters);
-  }
+template <typename Reset>
+static HRESULT resetDevice(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* parameters, const Reset& reset) {
   const D3DPRESENT_PARAMETERS requested = *parameters;
+  if (device != gameDevice) {
+    D3DPRESENT_PARAMETERS applied = withoutFullscreen(requested);
+    const HRESULT result = reset(&applied);
+    logParameters("otherDeviceReset", requested, applied, result);
+    if (SUCCEEDED(result)) {
+      *parameters = applied;
+    }
+    return result;
+  }
   AppliedParameters applied = appliedParameters(requested);
   if (presentation == Presentation::flip) {
     detachCanvas(device);
   }
-  const HRESULT result = originalReset(device, &applied.toDevice);
+  const HRESULT result = reset(&applied.toDevice);
   logParameters("deviceReset", requested, applied.toDevice, result);
   if (SUCCEEDED(result)) {
     acceptParameters(device, applied, parameters);
-    setGameBackBuffer(presentWindow(*parameters), parameters->BackBufferWidth, parameters->BackBufferHeight);
+    adoptGameWindow(windowOf(*parameters, focusWindow), parameters->BackBufferWidth, parameters->BackBufferHeight, false);
   }
+  return result;
+}
+
+static HRESULT STDMETHODCALLTYPE resetDetour(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* parameters) {
+  if (parameters == nullptr || resetDepth != 0) {
+    return originalReset(device, parameters);
+  }
+  resetDepth++;
+  const HRESULT result = resetDevice(device, parameters, [&](D3DPRESENT_PARAMETERS* applied) { return originalReset(device, applied); });
+  resetDepth--;
+  return result;
+}
+
+static HRESULT STDMETHODCALLTYPE resetExDetour(IDirect3DDevice9Ex* device, D3DPRESENT_PARAMETERS* parameters, D3DDISPLAYMODEEX* mode) {
+  if (parameters == nullptr || resetDepth != 0) {
+    return originalResetEx(device, parameters, mode);
+  }
+  resetDepth++;
+  const HRESULT result = resetDevice(device, parameters, [&](D3DPRESENT_PARAMETERS* applied) {
+    return originalResetEx(device, applied, nullptr); });
+  resetDepth--;
   return result;
 }
 
@@ -276,6 +341,14 @@ static HRESULT STDMETHODCALLTYPE createAdditionalSwapChainDetour(IDirect3DDevice
     IDirect3DSwapChain9** swapChain) {
   if (parameters == nullptr || swapChain == nullptr) {
     return originalCreateAdditionalSwapChain(device, parameters, swapChain);
+  }
+  HWND window = nullptr;
+  UINT width = 0;
+  UINT height = 0;
+  if (device != gameDevice || (gameBackBuffer(&window, &width, &height) && windowOf(*parameters, focusWindow) != window)) {
+    const HRESULT result = originalCreateAdditionalSwapChain(device, parameters, swapChain);
+    logParameters("otherSwapChainCreated", *parameters, *parameters, result);
+    return result;
   }
   if (presentation == Presentation::flip) {
     fatalError("The game shows its frames through a swap chain of its own, which presentation=flip does not do. Set presentation=copy in "
@@ -287,7 +360,7 @@ static HRESULT STDMETHODCALLTYPE createAdditionalSwapChainDetour(IDirect3DDevice
   logParameters("additionalSwapChainCreated", requested, applied, result);
   if (SUCCEEDED(result)) {
     *parameters = applied;
-    setGameBackBuffer(presentWindow(applied), applied.BackBufferWidth, applied.BackBufferHeight);
+    setGameBackBuffer(windowOf(applied, focusWindow), applied.BackBufferWidth, applied.BackBufferHeight);
   }
   return result;
 }
@@ -296,7 +369,13 @@ static void hookDevice(IDirect3DDevice9* device) {
   hookOwnDeviceMethod("IDirect3DDevice9::CreateAdditionalSwapChain", device, deviceCreateAdditionalSwapChainSlot,
     &createAdditionalSwapChainDetour, &originalCreateAdditionalSwapChain);
   hookOwnDeviceMethod("IDirect3DDevice9::Reset", device, deviceResetSlot, &resetDetour, &originalReset);
-  hookPresents(device, &presentDetour, &originalPresent, &swapChainPresentDetour, &originalSwapChainPresent);
+  IDirect3DDevice9Ex* const extended = extendedDevice(device);
+  if (extended != nullptr) {
+    hookMethod("IDirect3DDevice9Ex::ResetEx", extended, deviceResetExSlot, &resetExDetour, &originalResetEx);
+    extended->Release();
+  }
+  hookPresents(device, { &presentDetour, &originalPresent, &presentExDetour, &originalPresentEx, &swapChainPresentDetour,
+    &originalSwapChainPresent });
 }
 
 static IDirect3DDevice9Ex* createSampleDevice(IDirect3D9Ex* direct3D, HWND window, DWORD behavior) {
@@ -352,26 +431,42 @@ static void prepareFlip(IDirect3D9* direct3D, DWORD behaviorFlags) {
   DestroyWindow(window);
 }
 
-static HRESULT STDMETHODCALLTYPE createDeviceDetour(IDirect3D9* direct3D, UINT adapter, D3DDEVTYPE deviceType, HWND focus,
-    DWORD behaviorFlags, D3DPRESENT_PARAMETERS* parameters, IDirect3DDevice9** device) {
-  if (parameters == nullptr || device == nullptr) {
-    return originalCreateDevice(direct3D, adapter, deviceType, focus, behaviorFlags, parameters, device);
+// A device for another window than the main one, asked to be fullscreen, stays in its window; nothing else of it changes.
+template <typename Create>
+static HRESULT createOtherDevice(D3DPRESENT_PARAMETERS* parameters, const Create& create) {
+  const D3DPRESENT_PARAMETERS requested = *parameters;
+  D3DPRESENT_PARAMETERS applied = withoutFullscreen(requested);
+  const HRESULT result = create(&applied);
+  logParameters("otherDeviceCreated", requested, applied, result);
+  if (SUCCEEDED(result)) {
+    *parameters = applied;
+  }
+  return result;
+}
+
+template <typename Device, typename Create>
+static HRESULT createDevice(IDirect3D9* direct3D, HWND focus, DWORD behaviorFlags, D3DPRESENT_PARAMETERS* parameters, Device** device,
+    const Create& create) {
+  if (presentation == Presentation::flip) {
+    prepareFlip(direct3D, behaviorFlags);
+  }
+  if (!isMainWindow(windowOf(*parameters, focus))) {
+    return createOtherDevice(parameters, create);
   }
   const D3DPRESENT_PARAMETERS requested = *parameters;
   AppliedParameters applied = appliedParameters(requested);
   if (presentation == Presentation::flip) {
-    prepareFlip(direct3D, behaviorFlags);
     retireDevice(originalReset);
   }
-  const HRESULT result = originalCreateDevice(direct3D, adapter, deviceType, focus, behaviorFlags, &applied.toDevice, device);
+  const HRESULT result = create(&applied.toDevice);
   logParameters("deviceCreated", requested, applied.toDevice, result);
   if (FAILED(result)) {
     return result;
   }
-  writeLogLine("INFO", "deviceAdapter adapter=%u deviceType=%d behaviorFlags=0x%08lX", adapter, deviceType, behaviorFlags);
+  gameDevice = *device;
   acceptParameters(*device, applied, parameters);
   focusWindow = focus;
-  adoptGameWindow(presentWindow(*parameters), parameters->BackBufferWidth, parameters->BackBufferHeight, requested.Windowed == FALSE);
+  adoptGameWindow(windowOf(*parameters, focus), parameters->BackBufferWidth, parameters->BackBufferHeight, requested.Windowed == FALSE);
   if (presentation == Presentation::copy) {
     queueHooks();
     hookDevice(*device);
@@ -380,8 +475,37 @@ static HRESULT STDMETHODCALLTYPE createDeviceDetour(IDirect3D9* direct3D, UINT a
   return result;
 }
 
-static void onDirect3DCreated(IDirect3D9* direct3D) {
+static HRESULT STDMETHODCALLTYPE createDeviceDetour(IDirect3D9* direct3D, UINT adapter, D3DDEVTYPE deviceType, HWND focus,
+    DWORD behaviorFlags, D3DPRESENT_PARAMETERS* parameters, IDirect3DDevice9** device) {
+  if (parameters == nullptr || device == nullptr || deviceType == D3DDEVTYPE_NULLREF || creationDepth != 0) {
+    return originalCreateDevice(direct3D, adapter, deviceType, focus, behaviorFlags, parameters, device);
+  }
+  writeLogLine("INFO", "deviceAsked adapter=%u deviceType=%d behaviorFlags=0x%08lX", adapter, deviceType, behaviorFlags);
+  creationDepth++;
+  const HRESULT result = createDevice(direct3D, focus, behaviorFlags, parameters, device, [&](D3DPRESENT_PARAMETERS* applied) {
+    return originalCreateDevice(direct3D, adapter, deviceType, focus, behaviorFlags, applied, device); });
+  creationDepth--;
+  return result;
+}
+
+static HRESULT STDMETHODCALLTYPE createDeviceExDetour(IDirect3D9Ex* direct3D, UINT adapter, D3DDEVTYPE deviceType, HWND focus,
+    DWORD behaviorFlags, D3DPRESENT_PARAMETERS* parameters, D3DDISPLAYMODEEX* mode, IDirect3DDevice9Ex** device) {
+  if (parameters == nullptr || device == nullptr || deviceType == D3DDEVTYPE_NULLREF || creationDepth != 0) {
+    return originalCreateDeviceEx(direct3D, adapter, deviceType, focus, behaviorFlags, parameters, mode, device);
+  }
+  writeLogLine("INFO", "deviceAsked adapter=%u deviceType=%d behaviorFlags=0x%08lX extended=true", adapter, deviceType, behaviorFlags);
+  creationDepth++;
+  const HRESULT result = createDevice(direct3D, focus, behaviorFlags, parameters, device, [&](D3DPRESENT_PARAMETERS* applied) {
+    return originalCreateDeviceEx(direct3D, adapter, deviceType, focus, behaviorFlags, applied, nullptr, device); });
+  creationDepth--;
+  return result;
+}
+
+static void onDirect3DCreated(IDirect3D9* direct3D, IDirect3D9Ex* extended) {
   hookMethod("IDirect3D9::CreateDevice", direct3D, direct3DCreateDeviceSlot, &createDeviceDetour, &originalCreateDevice);
+  if (extended != nullptr) {
+    hookMethod("IDirect3D9Ex::CreateDeviceEx", extended, direct3DCreateDeviceExSlot, &createDeviceExDetour, &originalCreateDeviceEx);
+  }
 }
 
 void installDirect3DHooks(const Configuration& configuration) {

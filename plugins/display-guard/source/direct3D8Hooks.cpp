@@ -53,6 +53,8 @@ static ResetFunction originalReset = nullptr;
 static Device8PresentFunction originalPresent = nullptr;
 static RenderResolution renderResolution = RenderResolution::native;
 static DWORD desktopFormat = 0;
+// The device that draws into the game's main window. Others are left alone, apart from staying windowed.
+static void* gameDevice = nullptr;
 static HWND presentWindow = nullptr;
 static RECT presentedPicture = {};
 
@@ -96,7 +98,7 @@ static HRESULT STDMETHODCALLTYPE resetDetour(void* device, Direct3D8PresentParam
   Direct3D8PresentParameters applied = windowedParameters(requested);
   const HRESULT result = originalReset(device, &applied);
   logParameters("deviceReset", requested, applied, result);
-  if (SUCCEEDED(result)) {
+  if (SUCCEEDED(result) && device == gameDevice) {
     setGameBackBuffer(presentWindow, applied.backBufferWidth, applied.backBufferHeight);
   }
   return result;
@@ -109,7 +111,7 @@ static HRESULT STDMETHODCALLTYPE presentDetour(void* device, const RECT* source,
   UINT width = 0;
   UINT height = 0;
   RECT client = {};
-  if (!gameBackBuffer(&window, &width, &height) || (overrideWindow != nullptr && overrideWindow != window) || IsIconic(window)
+  if (device != gameDevice || !gameBackBuffer(&window, &width, &height) || (overrideWindow != nullptr && overrideWindow != window) || IsIconic(window)
       || !GetClientRect(window, &client) || IsRectEmpty(&client)) {
     return originalPresent(device, source, destination, overrideWindow, dirtyRegion);
   }
@@ -120,6 +122,7 @@ static HRESULT STDMETHODCALLTYPE presentDetour(void* device, const RECT* source,
       picture.left, picture.top, picture.right - picture.left, picture.bottom - picture.top);
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE);
   }
+  noteFrameShown();
   return originalPresent(device, source, &picture, overrideWindow, dirtyRegion);
 }
 
@@ -143,8 +146,12 @@ static HRESULT STDMETHODCALLTYPE createDeviceDetour(void* direct3D, UINT adapter
   if (FAILED(result)) {
     return result;
   }
-  presentWindow = applied.deviceWindow != nullptr ? applied.deviceWindow : focusWindow;
-  adoptGameWindow(presentWindow, applied.backBufferWidth, applied.backBufferHeight, requested.windowed == FALSE);
+  const HWND window = applied.deviceWindow != nullptr ? applied.deviceWindow : focusWindow;
+  if (isMainWindow(window)) {
+    gameDevice = *device;
+    presentWindow = window;
+    adoptGameWindow(window, applied.backBufferWidth, applied.backBufferHeight, requested.windowed == FALSE);
+  }
   queueHooks();
   hookMethod("IDirect3DDevice8::GetAvailableTextureMem", *device, getAvailableTextureMemorySlot, &getAvailableTextureMemoryDetour,
     &originalGetAvailableTextureMemory);

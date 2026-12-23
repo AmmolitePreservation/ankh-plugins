@@ -35,11 +35,12 @@ bool installExportHook(const char* moduleName, const char* exportName, void* det
 // fatal, since that code would run unhooked.
 void installHookOnce(const char* targetName, void* target, void* detour, void** original);
 
-// Points importingModule's import of functionName from importedModuleName at detour and gives what it pointed at
-// as original. Only calls importingModule makes through its import table reach the detour: not the plugin's own,
-// another plugin's or a system library's, so the hooks of several plugins chain in any order. False, with nothing
-// changed, when the module does not import the function. Fatal for imports by ordinal, without names or
-// delay-loaded.
+// Points importingModule's import of functionName from importedModuleName at detour and gives what it pointed at as original.
+// Only calls importingModule makes reach the detour: not the plugin's own, another plugin's or a system library's, so the
+// hooks of several plugins chain in any order. A delay-loaded import counts, as do one by ordinal and one in a table without
+// names, and the module is given the detour too when it asks GetProcAddress for the function, as a packed program does for
+// all its imports; original is set by then. False when the module does not import the function: then only such a request can
+// bring the detour into use.
 bool installImportHook(HMODULE importingModule, const char* importedModuleName, const char* functionName, void* detour,
   void** original);
 

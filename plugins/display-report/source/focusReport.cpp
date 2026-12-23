@@ -73,10 +73,6 @@ SetWindowsHookExAFunction originalSetWindowsHookExA = nullptr;
 ShowWindowFunction originalShowWindow = nullptr;
 SetForegroundWindowFunction originalSetForegroundWindow = nullptr;
 SwapBuffersFunction originalSwapBuffers = nullptr;
-CreateDeviceFunction originalCreateDevice = nullptr;
-PresentFunction originalPresent = nullptr;
-SwapChainPresentFunction originalSwapChainPresent = nullptr;
-thread_local unsigned presentDepth = 0;
 NtUserChangeDisplaySettingsFunction originalNtUserChangeDisplaySettings = nullptr;
 SdlGetHintFunction sdlGetHint = nullptr;
 SdlSetHintWithPriorityFunction originalSdlSetHintWithPriority = nullptr;
@@ -466,42 +462,11 @@ BOOL WINAPI swapBuffersDetour(HDC deviceContext) {
   return result;
 }
 
-// One of the two ways to present may call the other; a frame counts once.
-template <typename Present>
-HRESULT presentAndCount(const Present& present) {
-  presentDepth++;
-  const HRESULT result = present();
-  presentDepth--;
-  if (presentDepth == 0) {
-    countFrame(counterNow(), SUCCEEDED(result) ? TRUE : FALSE);
-  }
-  return result;
-}
-
-HRESULT STDMETHODCALLTYPE presentDetour(IDirect3DDevice9* device, const RECT* source, const RECT* destination, HWND window,
-    const RGNDATA* dirtyRegion) {
-  return presentAndCount([&] { return originalPresent(device, source, destination, window, dirtyRegion); });
-}
-
-HRESULT STDMETHODCALLTYPE swapChainPresentDetour(IDirect3DSwapChain9* swapChain, const RECT* source, const RECT* destination,
-    HWND window, const RGNDATA* dirtyRegion, DWORD flags) {
-  return presentAndCount([&] { return originalSwapChainPresent(swapChain, source, destination, window, dirtyRegion, flags); });
-}
-
-HRESULT STDMETHODCALLTYPE createDeviceDetour(IDirect3D9* direct3D, UINT adapter, D3DDEVTYPE deviceType, HWND focusWindow,
-    DWORD behaviorFlags, D3DPRESENT_PARAMETERS* parameters, IDirect3DDevice9** device) {
-  const HRESULT result = originalCreateDevice(direct3D, adapter, deviceType, focusWindow, behaviorFlags, parameters, device);
-  writeLogLine("INFO", "d3d9DeviceCreated result=0x%08lX windowed=%d width=%u height=%u refreshRate=%u interval=0x%X",
-    static_cast<unsigned long>(result), parameters->Windowed, parameters->BackBufferWidth, parameters->BackBufferHeight,
-    parameters->FullScreen_RefreshRateInHz, parameters->PresentationInterval);
-  if (SUCCEEDED(result)) {
-    hookPresents(*device, &presentDetour, &originalPresent, &swapChainPresentDetour, &originalSwapChainPresent);
-  }
-  return result;
-}
-
-void onDirect3DCreated(IDirect3D9* direct3D) {
-  hookMethod("IDirect3D9::CreateDevice", direct3D, direct3DCreateDeviceSlot, &createDeviceDetour, &originalCreateDevice);
+void onDeviceCreated(const CreatedDevice9& created) {
+  writeLogLine("INFO", "d3d9DeviceCreated windowed=%d width=%u height=%u refreshRate=%u interval=0x%X", created.parameters->Windowed,
+    created.parameters->BackBufferWidth, created.parameters->BackBufferHeight, created.parameters->FullScreen_RefreshRateInHz,
+    created.parameters->PresentationInterval);
+  followFrames(created.device, { nullptr, [](IDirect3DDevice9*, HRESULT result) { countFrame(counterNow(), SUCCEEDED(result) ? TRUE : FALSE); } });
 }
 
 int sdlSetHintWithPriorityDetour(const char* name, const char* value, int priority) {
@@ -609,6 +574,6 @@ void installFocusReporting(DWORD mainThreadID) {
 #endif
   hookExport("win32u.dll", "NtUserChangeDisplaySettings", &ntUserChangeDisplaySettingsDetour, &originalNtUserChangeDisplaySettings);
   installSdlReporting();
-  whenDirect3D9IsCreated(&onDirect3DCreated);
+  whenDevice9IsCreated(&onDeviceCreated);
   logCursorState("load");
 }

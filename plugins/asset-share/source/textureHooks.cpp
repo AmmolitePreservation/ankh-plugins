@@ -61,9 +61,6 @@ typedef HRESULT (STDMETHODCALLTYPE* UnlockSurfaceFunction)(IDirect3DSurface9*);
 typedef HRESULT (STDMETHODCALLTYPE* GetDCFunction)(IDirect3DSurface9*, HDC*);
 typedef HRESULT (STDMETHODCALLTYPE* ReleaseDCFunction)(IDirect3DSurface9*, HDC);
 
-CreateDeviceFunction originalCreateDevice = nullptr;
-PresentFunction originalPresent = nullptr;
-SwapChainPresentFunction originalSwapChainPresent = nullptr;
 CreateTextureFunction originalCreateTexture = nullptr;
 UpdateSurfaceFunction originalUpdateSurface = nullptr;
 UpdateTextureFunction originalUpdateTexture = nullptr;
@@ -235,21 +232,6 @@ void onFrame(IDirect3DDevice9* device) {
   }
   offerArrived(device);
   logTotals();
-}
-
-HRESULT STDMETHODCALLTYPE presentDetour(IDirect3DDevice9* device, const RECT* source, const RECT* destination, HWND window,
-    const RGNDATA* dirtyRegion) {
-  onFrame(device);
-  return originalPresent(device, source, destination, window, dirtyRegion);
-}
-
-HRESULT STDMETHODCALLTYPE swapChainPresentDetour(IDirect3DSwapChain9* swapChain, const RECT* source, const RECT* destination,
-    HWND window, const RGNDATA* dirtyRegion, DWORD flags) {
-  IDirect3DDevice9* device = nullptr;
-  requireResult(swapChain->GetDevice(&device), "GetDevice");
-  onFrame(device);
-  device->Release();
-  return originalSwapChainPresent(swapChain, source, destination, window, dirtyRegion, flags);
 }
 
 HRESULT createSystemTexture(IDirect3DDevice9* device, const TextureShape& shape, IDirect3DTexture9** texture) {
@@ -611,7 +593,7 @@ void hookDevice(IDirect3DDevice9* device, bool isLocking) {
   hookMethod("IDirect3DDevice9::BeginStateBlock", device, deviceBeginStateBlockSlot, &beginStateBlockDetour, &originalBeginStateBlock);
   hookMethod("IDirect3DDevice9::EndStateBlock", device, deviceEndStateBlockSlot, &endStateBlockDetour, &originalEndStateBlock);
   hookMethod("IDirect3DDevice9::GetTexture", device, deviceGetTextureSlot, &getTextureDetour, &originalGetTexture);
-  hookPresents(device, &presentDetour, &originalPresent, &swapChainPresentDetour, &originalSwapChainPresent);
+  followFrames(device, { &onFrame, nullptr });
   applyQueuedHooks();
 }
 
@@ -633,33 +615,23 @@ std::string nameOfAdapter(IDirect3DDevice9* device) {
 }
 
 const char* reasonNotToShare(IDirect3DDevice9* device) {
-  IDirect3DDevice9Ex* extended = nullptr;
-  if (FAILED(device->QueryInterface(__uuidof(IDirect3DDevice9Ex), reinterpret_cast<void**>(&extended)))) {
+  IDirect3DDevice9Ex* const extended = extendedDevice(device);
+  if (extended == nullptr) {
     return "displayGuardDoesNotFlip";
   }
   extended->Release();
   return !SwappableMemory::isAvailable() ? "windowsTooOld" : !hasContentKeys() ? "processorTooOld" : nullptr;
 }
 
-HRESULT STDMETHODCALLTYPE createDeviceDetour(IDirect3D9* direct3D, UINT adapter, D3DDEVTYPE type, HWND window, DWORD behavior,
-    D3DPRESENT_PARAMETERS* parameters, IDirect3DDevice9** device) {
-  const HRESULT result = originalCreateDevice(direct3D, adapter, type, window, behavior, parameters, device);
-  if (FAILED(result) || device == nullptr) {
-    return result;
-  }
-  const char* const reason = reasonNotToShare(*device);
+void onDeviceCreated(const CreatedDevice9& created) {
+  const char* const reason = reasonNotToShare(created.device);
   if (reason != nullptr) {
     writeLogLine("WARN", "nothingShared reason=%s", reason);
-    return result;
+    return;
   }
-  adapterName = nameOfAdapter(*device);
-  hookDevice(*device, (behavior & D3DCREATE_MULTITHREADED) != 0);
+  adapterName = nameOfAdapter(created.device);
+  hookDevice(created.device, (created.behaviorFlags & D3DCREATE_MULTITHREADED) != 0);
   writeLogLine("INFO", "sharing adapter=%s", adapterName.c_str());
-  return result;
-}
-
-void onDirect3DCreated(IDirect3D9* direct3D) {
-  hookMethod("IDirect3D9::CreateDevice", direct3D, direct3DCreateDeviceSlot, &createDeviceDetour, &originalCreateDevice);
 }
 
 }
@@ -670,5 +642,5 @@ void installTextureHooks(const Configuration& loadedConfiguration) {
     writeLogLine("INFO", "assetShareOff");
     return;
   }
-  whenDirect3D9IsCreated(&onDirect3DCreated);
+  whenDevice9IsCreated(&onDeviceCreated);
 }
