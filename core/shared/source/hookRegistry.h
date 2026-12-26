@@ -35,6 +35,10 @@ bool installExportHook(const char* moduleName, const char* exportName, void* det
 // fatal, since that code would run unhooked.
 void installHookOnce(const char* targetName, void* target, void* detour, void** original);
 
+// installHookOnce for a method some objects have a wrapper over, which ends in the function hooked first: a later call with
+// another target is noted in the log and changes nothing. For a hook the game can do without.
+void installHookOnceOrNote(const char* targetName, void* target, void* detour, void** original);
+
 // Points importingModule's import of functionName from importedModuleName at detour and gives what it pointed at as original.
 // Only calls importingModule makes reach the detour: not the plugin's own, another plugin's or a system library's, so the
 // hooks of several plugins chain in any order. A delay-loaded import counts, as do one by ordinal and one in a table without

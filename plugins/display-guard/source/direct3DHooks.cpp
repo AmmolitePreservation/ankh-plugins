@@ -371,7 +371,8 @@ static void hookDevice(IDirect3DDevice9* device) {
   hookOwnDeviceMethod("IDirect3DDevice9::Reset", device, deviceResetSlot, &resetDetour, &originalReset);
   IDirect3DDevice9Ex* const extended = extendedDevice(device);
   if (extended != nullptr) {
-    hookOwnDeviceMethod("IDirect3DDevice9Ex::ResetEx", extended, deviceResetExSlot, &resetExDetour, &originalResetEx);
+    installHookOnceOrNote("IDirect3DDevice9Ex::ResetEx", ownDeviceMethod(extended, deviceResetExSlot), reinterpret_cast<void*>(&resetExDetour),
+      reinterpret_cast<void**>(&originalResetEx));
     extended->Release();
   }
   hookPresents(device, { &presentDetour, &originalPresent, &presentExDetour, &originalPresentEx, &swapChainPresentDetour,

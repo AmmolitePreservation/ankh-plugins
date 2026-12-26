@@ -45,6 +45,12 @@ ChangeDisplaySettingsWFunction originalChangeDisplaySettingsW = nullptr;
 ChangeDisplaySettingsExAFunction originalChangeDisplaySettingsExA = nullptr;
 ChangeDisplaySettingsExWFunction originalChangeDisplaySettingsExW = nullptr;
 
+// The game runs whatever Windows or other programs have put over a method: this only watches.
+template <typename Function>
+void noteOrHook(const char* methodName, void* target, Function detour, Function* original) {
+  installHookOnceOrNote(methodName, target, reinterpret_cast<void*>(detour), reinterpret_cast<void**>(original));
+}
+
 [[noreturn]] void refuse(const char* request, unsigned width, unsigned height) {
   if (!isGame) {
     fatalError("Stopped before this program asked Windows for %s (%ux%u). It is not the game, so no plugin puts it into a window, "
@@ -90,10 +96,10 @@ void hookResets(HRESULT result, D3DDEVTYPE type, IDirect3DDevice9* device) {
   if (FAILED(result) || type == D3DDEVTYPE_NULLREF || device == nullptr) {
     return;
   }
-  hookOwnDeviceMethod("IDirect3DDevice9::Reset", device, deviceResetSlot, &resetDetour, &originalReset);
+  noteOrHook("IDirect3DDevice9::Reset", ownDeviceMethod(device, deviceResetSlot), &resetDetour, &originalReset);
   IDirect3DDevice9Ex* const extended = extendedDevice(device);
   if (extended != nullptr) {
-    hookOwnDeviceMethod("IDirect3DDevice9Ex::ResetEx", extended, deviceResetExSlot, &resetExDetour, &originalResetEx);
+    noteOrHook("IDirect3DDevice9Ex::ResetEx", methodOf(extended, deviceResetExSlot), &resetExDetour, &originalResetEx);
     extended->Release();
   }
 }
@@ -115,9 +121,9 @@ HRESULT STDMETHODCALLTYPE createDeviceExDetour(IDirect3D9Ex* direct3D, UINT adap
 }
 
 void onDirect3D9Created(IDirect3D9* direct3D, IDirect3D9Ex* extended) {
-  hookMethod("IDirect3D9::CreateDevice", direct3D, direct3DCreateDeviceSlot, &createDeviceDetour, &originalCreateDevice);
+  noteOrHook("IDirect3D9::CreateDevice", methodOf(direct3D, direct3DCreateDeviceSlot), &createDeviceDetour, &originalCreateDevice);
   if (extended != nullptr) {
-    hookMethod("IDirect3D9Ex::CreateDeviceEx", extended, direct3DCreateDeviceExSlot, &createDeviceExDetour, &originalCreateDeviceEx);
+    noteOrHook("IDirect3D9Ex::CreateDeviceEx", methodOf(extended, direct3DCreateDeviceExSlot), &createDeviceExDetour, &originalCreateDeviceEx);
   }
 }
 
@@ -131,13 +137,13 @@ HRESULT STDMETHODCALLTYPE createDevice8Detour(void* direct3D, UINT adapter, DWOR
   requireWindowed8("CreateDevice8", parameters);
   const HRESULT result = originalCreateDevice8(direct3D, adapter, type, focus, behaviorFlags, parameters, device);
   if (SUCCEEDED(result) && device != nullptr && *device != nullptr) {
-    hookMethod("IDirect3DDevice8::Reset", *device, device8ResetSlot, &reset8Detour, &originalReset8);
+    noteOrHook("IDirect3DDevice8::Reset", methodOf(*device, device8ResetSlot), &reset8Detour, &originalReset8);
   }
   return result;
 }
 
 void onDirect3D8Created(void* direct3D) {
-  hookMethod("IDirect3D8::CreateDevice", direct3D, direct3D8CreateDeviceSlot, &createDevice8Detour, &originalCreateDevice8);
+  noteOrHook("IDirect3D8::CreateDevice", methodOf(direct3D, direct3D8CreateDeviceSlot), &createDevice8Detour, &originalCreateDevice8);
 }
 
 // Asking whether a mode would work changes nothing, and without a mode Windows goes back to the desktop's own.

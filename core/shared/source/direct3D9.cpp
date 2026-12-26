@@ -162,7 +162,8 @@ void hookPresents(IDirect3DDevice9* device, const PresentDetours9& detours) {
   hookMethod("IDirect3DDevice9::Present", device, devicePresentSlot, detours.present, detours.originalPresent);
   IDirect3DDevice9Ex* const extended = extendedDevice(device);
   if (extended != nullptr) {
-    hookMethod("IDirect3DDevice9Ex::PresentEx", extended, devicePresentExSlot, detours.presentEx, detours.originalPresentEx);
+    installHookOnceOrNote("IDirect3DDevice9Ex::PresentEx", methodOf(extended, devicePresentExSlot), reinterpret_cast<void*>(detours.presentEx),
+      reinterpret_cast<void**>(detours.originalPresentEx));
     extended->Release();
   }
   IDirect3DSwapChain9* swapChain = nullptr;

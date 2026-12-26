@@ -191,7 +191,8 @@ bool installExportHook(const char* moduleName, const char* exportName, void* det
   return installHook(targetName, resolveLoadedExport(moduleName, exportName), detour, original);
 }
 
-void installHookOnce(const char* targetName, void* target, void* detour, void** original) {
+// Null when nothing of this name is hooked.
+static void* hookedAt(const char* targetName) {
   AcquireSRWLockShared(&registryLock);
   void* installedAt = nullptr;
   for (size_t index = 0; index < hookedTargetCount; index++) {
@@ -200,6 +201,20 @@ void installHookOnce(const char* targetName, void* target, void* detour, void** 
     }
   }
   ReleaseSRWLockShared(&registryLock);
+  return installedAt;
+}
+
+void installHookOnceOrNote(const char* targetName, void* target, void* detour, void** original) {
+  void* const installedAt = hookedAt(targetName);
+  if (installedAt == nullptr) {
+    installHook(targetName, target, detour, original);
+  } else if (installedAt != target) {
+    writeLogLine("INFO", "hookWrapped target=%s hookedAt=%p wrapper=%p", targetName, installedAt, target);
+  }
+}
+
+void installHookOnce(const char* targetName, void* target, void* detour, void** original) {
+  void* const installedAt = hookedAt(targetName);
   if (installedAt == nullptr) {
     installHook(targetName, target, detour, original);
   } else if (installedAt != target) {
