@@ -19,7 +19,8 @@ class Game:
       gamesFolder = self.root / "games"
       known = sorted(path.parent.name for path in gamesFolder.glob("*/game.cfg"))
       raise ValueError(f"no game named {name!r} in {gamesFolder}; the games are {', '.join(known)}")
-    settings = {"executable": [], "architecture": [], "loader": [], "companion": [], "launcher": [], "timeDateStamp": []}
+    settings = {"executable": [], "architecture": [], "loader": [], "companion": [], "launcher": [], "timeDateStamp": [],
+      "exclusiveFullscreen": []}
     for line in configPath.read_text(encoding="ascii").splitlines():
       line = line.strip()
       if line and not line.startswith("#"):
@@ -46,6 +47,8 @@ class Game:
     self.executablePath = self.installFolder / executables[0]
     self.executableName = self.executablePath.name
     self.companionPaths = [self.executablePath.parent / companion for companion in settings["companion"]]
+    if settings["exclusiveFullscreen"] not in ([], ["refused"]):
+      raise ValueError(f"{configPath}: exclusiveFullscreen can only be refused, once")
     if len(settings["launcher"]) > 1:
       raise ValueError(f"{configPath} sets launcher more than once")
     self.launcherPath = self.executablePath.parent / settings["launcher"][0] if settings["launcher"] else None

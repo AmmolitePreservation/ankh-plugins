@@ -1,3 +1,4 @@
+#include "buildCommit.h"
 #include "daoRedirect.h"
 #include "fatalError.h"
 #include "hookRegistry.h"
@@ -5,10 +6,6 @@
 #include "sessionLog.h"
 
 #include <windows.h>
-
-#ifndef ankhPluginsBuildCommit
-#error "ankhPluginsBuildCommit must be defined by the build (see build.ps1)"
-#endif
 
 static const char* const pluginName = "database-dao";
 static const char* const databaseDAOVersion = "0.1.0";
@@ -27,7 +24,7 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
 
   setFatalErrorTitle(pluginName);
   openSessionLog(host->pluginDirectory, pluginName, host->sessionStamp);
-  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s", databaseDAOVersion, ankhPluginsBuildCommit);
+  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s", databaseDAOVersion, buildCommit);
   initializeHookRegistry();
   installDAORedirect();
   writeLogLine("INFO", "loadComplete");

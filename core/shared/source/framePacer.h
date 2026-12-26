@@ -6,5 +6,7 @@
 const unsigned long framesPerSecondLimit = 1000;
 
 void startFramePacer(unsigned long foregroundFramesPerSecond, unsigned long backgroundFramesPerSecond);
+// One of the two rates from now on. On the thread that presents.
+void changeFrameRate(bool isForeground, unsigned long framesPerSecond);
 
 void paceFrame();

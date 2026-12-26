@@ -21,9 +21,6 @@ endif()
 if(NOT DEFINED rootDirectory)
   message(FATAL_ERROR "rootDirectory is not set (build.ps1 sets it from -root)")
 endif()
-if(NOT DEFINED diagnosticPlugins)
-  message(FATAL_ERROR "diagnosticPlugins is not set (build.ps1 sets it from layout.ps1)")
-endif()
 if(NOT DEFINED ankhPluginsBuildCommit)
   message(FATAL_ERROR "ankhPluginsBuildCommit is not set (build.ps1 sets it from git)")
 endif()
@@ -65,9 +62,17 @@ target_compile_options(minhook PRIVATE /O2 /Gy /Brepro)
 
 function(applyCompileSettings targetName)
   # MSVC deprecates the bounded C string functions the code uses in favor of its _s variants.
-  target_compile_definitions(${targetName} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _HAS_EXCEPTIONS=0 _CRT_SECURE_NO_WARNINGS
-    "ankhPluginsBuildCommit=\"${ankhPluginsBuildCommit}\"")
+  target_compile_definitions(${targetName} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _HAS_EXCEPTIONS=0 _CRT_SECURE_NO_WARNINGS)
   target_compile_options(${targetName} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /WX /EHs-c- /GR- /Gy /utf-8 /O2 /Brepro>)
+endfunction()
+
+# For a target of code that throws, such as a library's own: exceptions stay inside it and never cross into the game.
+function(allowExceptions targetName)
+  get_target_property(options ${targetName} COMPILE_OPTIONS)
+  string(REPLACE "/EHs-c-" "/EHsc" options "${options}")
+  get_target_property(definitions ${targetName} COMPILE_DEFINITIONS)
+  list(REMOVE_ITEM definitions "_HAS_EXCEPTIONS=0")
+  set_target_properties(${targetName} PROPERTIES COMPILE_OPTIONS "${options}" COMPILE_DEFINITIONS "${definitions}")
 endfunction()
 
 function(applyLinkSettings targetName)
@@ -83,7 +88,12 @@ endfunction()
 
 # What every DLL is linked with. Function-level linking lets the linker drop what a DLL does not use.
 file(GLOB sharedSources CONFIGURE_DEPENDS "${coreDirectory}/shared/source/*.cpp")
-add_library(shared STATIC EXCLUDE_FROM_ALL ${sharedSources})
+file(CONFIGURE OUTPUT "${generatedDirectory}/buildCommit.cpp" CONTENT [[
+#include "buildCommit.h"
+
+const char buildCommit[] = "@ankhPluginsBuildCommit@";
+]] @ONLY)
+add_library(shared STATIC EXCLUDE_FROM_ALL ${sharedSources} "${generatedDirectory}/buildCommit.cpp")
 target_include_directories(shared PUBLIC "${coreDirectory}/shared/source")
 target_link_libraries(shared PUBLIC minhook)
 applyCompileSettings(shared)
@@ -385,7 +395,7 @@ function(stageGameFile sourcePath stagedName)
 endfunction()
 
 # addGame(<game>): the target <game>, which builds everything the game's install takes into games/<game>/bin: the
-# loader its game.cfg names, every plugin its plugins.txt lists and the diagnostic plugins, each the game's own build
+# loader its game.cfg names and every plugin its plugins.txt lists or build.ps1 -add names for it, each the game's own build
 # where the game has a part in it and a copy of the central one otherwise, and in game/ the game.cfg and plugins.txt
 # the loader reads there. A function, so that what one game's game.cmake sets does not reach the next game.
 function(addGame game)
@@ -411,7 +421,9 @@ function(addGame game)
       list(APPEND gamePlugins "${CMAKE_MATCH_1}")
     endif()
   endforeach()
-  list(APPEND gamePlugins ${diagnosticPlugins})
+  if(game STREQUAL "${addedPluginsGame}")
+    list(APPEND gamePlugins ${addedPlugins})
+  endif()
   list(REMOVE_DUPLICATES gamePlugins)
 
   addPluginFolders("${gameDirectory}/plugins" "${game}")
@@ -428,7 +440,7 @@ function(addGame game)
       continue()
     endif()
     if(NOT pluginName IN_LIST centralPluginNames)
-      message(FATAL_ERROR "${game} takes ${pluginName}.dll (its plugins.txt or the diagnostic plugins), and no plugins folder holds ${pluginName}")
+      message(FATAL_ERROR "${game} takes ${pluginName}.dll (its plugins.txt or build.ps1 -add), and no plugins folder holds ${pluginName}")
     endif()
     get_property(pluginFolder GLOBAL PROPERTY "pluginFolder.${pluginName}")
     get_property(extraSettingsFiles GLOBAL PROPERTY "pluginSettings.${pluginName}")
@@ -475,7 +487,7 @@ function(addGame game)
   foreach(handlerFolder IN LISTS handlerFolders)
     get_filename_component(handlerFolderName "${handlerFolder}" NAME)
     if(NOT handlerFolderName IN_LIST gamePlugins)
-      message(FATAL_ERROR "${handlerFolder} names no plugin ${game} takes (its plugins.txt or the diagnostic plugins)")
+      message(FATAL_ERROR "${handlerFolder} names no plugin ${game} takes (its plugins.txt)")
     endif()
   endforeach()
   get_property(ownUsedSettingsFiles GLOBAL PROPERTY "usedSettingsFiles.${game}")

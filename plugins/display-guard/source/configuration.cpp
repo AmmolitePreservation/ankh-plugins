@@ -6,10 +6,12 @@
 Configuration loadConfiguration(const std::string& pluginDirectory) {
   Configuration configuration = {};
   std::string renderResolution;
+  std::string presentation;
   std::string windowModules;
   const SettingDefinition definitions[] = {
     { "monitor", SettingKind::text, &configuration.monitor, false },
     { "renderResolution", SettingKind::text, &renderResolution, false },
+    { "presentation", SettingKind::text, &presentation, false },
     { "startMinimized", SettingKind::boolean, &configuration.startMinimized, false },
     { "releaseInput", SettingKind::boolean, &configuration.releaseInput, false },
     { "confineCursor", SettingKind::boolean, &configuration.confineCursor, false },
@@ -22,6 +24,13 @@ Configuration loadConfiguration(const std::string& pluginDirectory) {
     configuration.renderResolution = RenderResolution::game;
   } else {
     fatalError("display-guard.cfg: renderResolution must be native or game, not '%s'", renderResolution.c_str());
+  }
+  if (presentation == "copy") {
+    configuration.presentation = Presentation::copy;
+  } else if (presentation == "flip") {
+    configuration.presentation = Presentation::flip;
+  } else {
+    fatalError("display-guard.cfg: presentation must be copy or flip, not '%s'", presentation.c_str());
   }
   size_t start = 0;
   while (!windowModules.empty() && start <= windowModules.size()) {

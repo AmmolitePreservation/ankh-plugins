@@ -89,10 +89,14 @@ class GameDefinitionTest(unittest.TestCase):
     time.sleep(otherProgramSeconds)
     self.assertIsNone(windowsApi.exitCode(self.handle))
     self.assertEqual(windowsApi.messageBoxes(self.processID), [])
-    self.assertEqual(sessionLogPaths(self.game.pluginsFolder, self.processID, self.startedAt), {})
+    # The loader refuses it exclusive fullscreen, and says so in its log; no plugin starts.
+    self.assertEqual(list(sessionLogPaths(self.game.pluginsFolder, self.processID, self.startedAt)), ["loader"])
+    self.assertIn("exclusiveFullscreenRefused", self.loaderEvents())
+    self.assertNotIn("pluginLoaded", self.loaderEvents())
 
   def testAPluginTheGameFolderListsIsAddedToThePlayersList(self):
     playersList = self.game.pluginsFolder / "plugins.txt"
+    shutil.copyfile(self.shippedList, playersList)
     with self.shippedList.open("a", encoding="ascii", newline="") as shipped:
       shipped.write("\r\n#shippedLater.dll\r\n")
     self.start(self.game.executablePath)

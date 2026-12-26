@@ -53,7 +53,8 @@ GameDefinition readGameDefinition(const std::string& pluginsDirectory) {
   GameSetting companion = { "companion", 0, anyNumber, {} };
   GameSetting launcher = { "launcher", 0, 1, {} };
   GameSetting timeDateStamp = { "timeDateStamp", 0, 1, {} };
-  GameSetting* const settings[] = { &executable, &architecture, &loader, &companion, &launcher, &timeDateStamp };
+  GameSetting exclusiveFullscreen = { "exclusiveFullscreen", 0, 1, {} };
+  GameSetting* const settings[] = { &executable, &architecture, &loader, &companion, &launcher, &timeDateStamp, &exclusiveFullscreen };
   const std::vector<std::string> lines = splitLines(readGameDefinitionFile(pluginsDirectory, gameFileName));
   for (size_t index = 0; index < lines.size(); index++) {
     const std::string line = trimWhitespace(lines[index]);
@@ -82,7 +83,11 @@ GameDefinition readGameDefinition(const std::string& pluginsDirectory) {
       fatalError("%s sets %s more than once", path.c_str(), setting->key);
     }
   }
+  if (!exclusiveFullscreen.values.empty() && exclusiveFullscreen.values[0] != "refused") {
+    fatalError("%s: exclusiveFullscreen can only be refused, not %s", path.c_str(), exclusiveFullscreen.values[0].c_str());
+  }
   GameDefinition definition = {};
+  definition.refusesExclusiveFullscreen = !exclusiveFullscreen.values.empty();
   definition.executableName = fileNameOf(executable.values[0]);
   definition.loaderName = loader.values[0];
   definition.companionNames = companion.values;

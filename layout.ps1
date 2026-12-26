@@ -11,8 +11,8 @@ games\<game>\game.cfg names the game's executable relative to its install folder
 it, and the ankh-plugins folder beside it gets every plugin the game's plugins.txt names and, in its game folder, the
 game's game.cfg and plugins.txt, which tell the loader which game it is in; a newer build replaces all of them. No
 settings files: each plugin carries its own and writes or updates them in the ankh-plugins folder when the game starts,
-so a player's settings are never replaced. The diagnostic plugins never ship; Copy-PluginLayout -diagnostics adds them
-to an install, and the loader keeps a listed plugin whose DLL the folder holds. The licenses folder of ankh-plugins
+so a player's settings are never replaced. Copy-PluginLayout adds further plugins to an install when it is told their
+names, and the loader keeps a listed plugin whose DLL the folder holds. The licenses folder of ankh-plugins
 gets this repository's license and the notices of the code built into the DLLs.
 
 The kit is the download for a game that has none of its own: every loader and every central plugin of an architecture
@@ -157,10 +157,6 @@ function Get-GameArchitecture {
     throw "$(Get-GameConfigPath $game): architecture must be x64 or x86, not $architecture"
   }
   return $architecture
-}
-
-function Get-DiagnosticPlugins {
-  return @("stability-guard.dll", "display-report.dll")
 }
 
 function Get-CentralBinaryFolder {
@@ -336,12 +332,13 @@ function Get-ReleaseFingerprint {
   return ([System.BitConverter]::ToString($hasher.ComputeHash($bytes)) -replace "-", "").ToLowerInvariant()
 }
 
-function Add-DiagnosticPlugins {
-  param([string]$game, [string]$clientFolder)
+function Add-Plugins {
+  # Puts plugins the game's plugins.txt does not list into an install, ahead of its others in the player's list.
+  param([string]$game, [string]$clientFolder, [string[]]$pluginNames)
   $binaryFolder = Get-GameBinaryFolder $game
   $pluginsFolder = Join-Path $clientFolder "ankh-plugins"
-  $diagnosticPlugins = @(Get-DiagnosticPlugins)
-  foreach ($plugin in $diagnosticPlugins) {
+  $plugins = @($pluginNames | ForEach-Object { "$_.dll" })
+  foreach ($plugin in $plugins) {
     Copy-LayoutFile (Join-Path $binaryFolder $plugin) $pluginsFolder
   }
   $listPath = Join-Path $pluginsFolder "plugins.txt"
@@ -350,23 +347,23 @@ function Add-DiagnosticPlugins {
     $lines = @(Get-Content -LiteralPath $listPath)
   }
   $listed = @($lines | ForEach-Object { $_.Trim().TrimStart("#").Trim() })
-  $missing = @($diagnosticPlugins | Where-Object { $listed -notcontains $_ })
+  $missing = @($plugins | Where-Object { $listed -notcontains $_ })
   if ($missing.Count -gt 0) {
     [System.IO.File]::WriteAllText($listPath, ((@($missing) + $lines) -join "`r`n"), [System.Text.Encoding]::ASCII)
   }
-  return "diagnostic plugins $($diagnosticPlugins -join ', ')"
+  return "added plugins $($plugins -join ', ')"
 }
 
 function Copy-PluginLayout {
-  param([string]$game, [string]$destination, [switch]$diagnostics)
+  param([string]$game, [string]$destination, [string[]]$addedPlugins = @())
   $executablePath = Join-Path $destination (Get-GameExecutable $game)
   if (-not (Test-Path -LiteralPath $executablePath)) {
     throw "$destination has no $(Get-GameExecutable $game)"
   }
   $clientFolder = Split-Path $executablePath
   $installed = Copy-ReleaseFiles $game $clientFolder
-  if ($diagnostics) {
-    $installed += ", " + (Add-DiagnosticPlugins $game $clientFolder)
+  if ($addedPlugins.Count -gt 0) {
+    $installed += ", " + (Add-Plugins $game $clientFolder $addedPlugins)
   }
   return $installed
 }

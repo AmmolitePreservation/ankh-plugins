@@ -318,6 +318,7 @@ BOOL WINAPI swapBuffersDetour(HDC deviceContextHandle) {
   deviceContext->CopyResource(backBuffer, sharedTexture);
   backBuffer->Release();
   requireResult(swapChain->Present(0, 0), "IDXGISwapChain::Present");
+  noteFrameShown();
   return TRUE;
 }
 

@@ -6,8 +6,12 @@
 // for applyQueuedHooks, which enables them together; every other hook is enabled as it is installed.
 void initializeHookRegistry();
 
-// Enables the hooks waiting since initializeHookRegistry, on the thread that called it, once. A plugin's CompleteLoad
-// calls it when its Load returns; nothing when the registry was never initialized.
+// Has the hooks installed on this thread from now on wait for applyQueuedHooks again: for several that go in together while
+// the game runs, when enabling them one at a time would stop its threads as often, tens of milliseconds a time.
+void queueHooks();
+
+// Enables the hooks waiting since initializeHookRegistry or queueHooks, on the thread that called it, once each. A plugin's
+// CompleteLoad calls it when its Load returns; nothing when the registry was never initialized.
 void applyQueuedHooks();
 
 // Looks up an export in a module that is already loaded. Fatal when missing.
@@ -31,11 +35,16 @@ bool installExportHook(const char* moduleName, const char* exportName, void* det
 // fatal, since that code would run unhooked.
 void installHookOnce(const char* targetName, void* target, void* detour, void** original);
 
-// Points importingModule's import of functionName from importedModuleName at detour and gives what it pointed at
-// as original. Only calls importingModule makes through its import table reach the detour: not the plugin's own,
-// another plugin's or a system library's, so the hooks of several plugins chain in any order. False, with nothing
-// changed, when the module does not import the function. Fatal for imports by ordinal, without names or
-// delay-loaded.
+// installHookOnce for a method some objects have a wrapper over, which ends in the function hooked first: a later call with
+// another target is noted in the log and changes nothing. For a hook the game can do without.
+void installHookOnceOrNote(const char* targetName, void* target, void* detour, void** original);
+
+// Points importingModule's import of functionName from importedModuleName at detour and gives what it pointed at as original.
+// Only calls importingModule makes reach the detour: not the plugin's own, another plugin's or a system library's, so the
+// hooks of several plugins chain in any order. A delay-loaded import counts, as do one by ordinal and one in a table without
+// names, and the module is given the detour too when it asks GetProcAddress for the function, as a packed program does for
+// all its imports; original is set by then. False when the module does not import the function: then only such a request can
+// bring the detour into use.
 bool installImportHook(HMODULE importingModule, const char* importedModuleName, const char* functionName, void* detour,
   void** original);
 

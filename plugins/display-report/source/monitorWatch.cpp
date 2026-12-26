@@ -1,6 +1,7 @@
 #include "monitorWatch.h"
 
 #include "fatalError.h"
+#include "gameForeground.h"
 #include "sessionLog.h"
 
 #include <windows.h>
@@ -30,12 +31,6 @@ struct MonitorState {
 MonitorState loggedStates[monitorCapacity];
 DWORD loggedStateCount = 0;
 bool hasLoggedQueryFailure = false;
-
-bool isGameInForeground() {
-  DWORD processID = 0;
-  HWND foreground = GetForegroundWindow();
-  return foreground != nullptr && GetWindowThreadProcessId(foreground, &processID) != 0 && processID == GetCurrentProcessId();
-}
 
 MonitorState* findLoggedState(const char* device) {
   for (DWORD index = 0; index < loggedStateCount; index++) {

@@ -1,3 +1,4 @@
+#include "buildCommit.h"
 #include "fatalError.h"
 #include "hookRegistry.h"
 #include "moduleWatch.h"
@@ -5,10 +6,6 @@
 #include "sessionLog.h"
 
 #include <windows.h>
-
-#ifndef ankhPluginsBuildCommit
-#error "ankhPluginsBuildCommit must be defined by the build (see build.ps1)"
-#endif
 
 // The plugin the tests of watchModuleLoads load into the fixture game: it hooks fixtureModule.dll's one export each
 // time the module is loaded, so the export answers 40 more than its own value, and takes the hook back each time the
@@ -50,7 +47,7 @@ __declspec(dllexport) DWORD Load(const PluginHost* host) {
   isLoaded = true;
   setFatalErrorTitle(pluginName);
   openSessionLog(host->pluginDirectory, pluginName, host->sessionStamp);
-  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", probeVersion, ankhPluginsBuildCommit,
+  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s mainThreadID=%lu", probeVersion, buildCommit,
     host->mainThreadID);
   initializeHookRegistry();
   watchModuleLoads(moduleName, &hookModule, &unhookModule);

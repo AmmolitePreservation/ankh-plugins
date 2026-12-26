@@ -13,9 +13,10 @@
   repository's .venv and, for a game that builds its own executable (a fixture), runs the loader and a test plugin in
   it. -buildCommit stamps the DLLs with that text in place of the root's checked-out commit. -gameFolder installs the
   build into the game's install folder as a release lays it out (layout.ps1), leaving the folder's settings files to
-  the plugins; -diagnostics adds the diagnostic plugins to it.
+  the plugins; -add names central plugins, separated by commas, that the game's plugins.txt does not list and this
+  install gets too, such as resource-report.
 .EXAMPLE
-  .\build.ps1 -game soma -test -diagnostics -gameFolder "<SOMA install folder>"
+  .\build.ps1 -game soma -test -add display-report,stability-guard -gameFolder "<SOMA install folder>"
 .EXAMPLE
   .\build.ps1 -root fixtureRoot -game fixture-x64 -test
 .EXAMPLE
@@ -27,11 +28,13 @@ param(
   [string]$root,
   [switch]$test,
   [string]$gameFolder,
-  [switch]$diagnostics,
+  [string[]]$add = @(),
   [string]$buildCommit
 )
-if ($diagnostics -and -not $gameFolder) {
-  throw "-diagnostics adds the diagnostic plugins to the -gameFolder install"
+# powershell -File hands a list over as one text.
+$addedPlugins = @($add | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($addedPlugins.Count -gt 0 -and -not $gameFolder) {
+  throw "-add is for the -gameFolder install"
 }
 if ([bool]$game -eq [bool]$architecture) {
   throw "Name a game with -game, or an architecture with -architecture for every loader and central plugin of it"
@@ -59,7 +62,7 @@ if ($game) {
   # Read here so that a game.cfg the build could not use stops it with the reason.
   Get-GameCompanions $game | Out-Null
   Get-GameTimeDateStamp $game | Out-Null
-  $plugins = @(Get-ShippedPlugins $game) + @(Get-DiagnosticPlugins)
+  $plugins = @(Get-ShippedPlugins $game) + @($addedPlugins | ForEach-Object { "$_.dll" })
 } else {
   $buildTarget = "central"
   $buildDirectory = Split-Path (Split-Path (Get-CentralBinaryFolder $architecture))
@@ -156,7 +159,7 @@ function Test-LibraryExport {
 
 function Install-Build {
   param([string]$folder)
-  Write-BuildLog ("Installed " + (Copy-PluginLayout $game $folder -diagnostics:$diagnostics) + " into $folder")
+  Write-BuildLog ("Installed " + (Copy-PluginLayout $game $folder $addedPlugins) + " into $folder")
 }
 
 Import-VisualStudioEnvironment
@@ -164,9 +167,8 @@ if (-not $buildCommit) {
   $buildCommit = Get-BuildCommit
 }
 Write-BuildLog "Building commit $buildCommit for $buildTarget in the $architecture build"
-$diagnosticPluginNames = @(Get-DiagnosticPlugins | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) })
 Invoke-NativeStep "CMake configure" {
-  & cmake.exe -S $PSScriptRoot -B $buildDirectory -G Ninja -DCMAKE_BUILD_TYPE=Release "-DankhPluginsBuildCommit=$buildCommit" "-DrootDirectory=$root" "-DbuildArchitecture=$architecture" "-DdiagnosticPlugins=$($diagnosticPluginNames -join ';')"
+  & cmake.exe -S $PSScriptRoot -B $buildDirectory -G Ninja -DCMAKE_BUILD_TYPE=Release "-DankhPluginsBuildCommit=$buildCommit" "-DrootDirectory=$root" "-DbuildArchitecture=$architecture" "-DaddedPluginsGame=$game" "-DaddedPlugins=$($addedPlugins -join ';')"
 }
 Invoke-NativeStep "CMake build" { & cmake.exe --build $buildDirectory --target $buildTarget }
 foreach ($fileName in $requiredExports.Keys) {
@@ -196,7 +198,7 @@ if ($test) {
     foreach ($builtLauncher in $launcher) {
       Copy-Item -LiteralPath (Join-Path $binaryDirectory $builtLauncher) -Destination $fixtureFolder
     }
-    Write-BuildLog ("Fixture install: " + (Copy-PluginLayout $game $fixtureFolder -diagnostics))
+    Write-BuildLog ("Fixture install: " + (Copy-PluginLayout $game $fixtureFolder))
     $env:ankhPluginsFixtureRoot = $root
     $env:ankhPluginsFixtureGame = $game
     $env:ankhPluginsFixtureFolder = $fixtureFolder

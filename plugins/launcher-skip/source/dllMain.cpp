@@ -1,3 +1,4 @@
+#include "buildCommit.h"
 #include "entryPointHook.h"
 #include "fatalError.h"
 #include "gameDefinition.h"
@@ -9,9 +10,6 @@
 #include <cstdio>
 #include <string>
 
-#ifndef ankhPluginsBuildCommit
-#error "ankhPluginsBuildCommit must be defined by the build (see build.ps1)"
-#endif
 #if !defined(_M_IX86)
 #error "launcher-skip's msimg32.dll stubs are x86 only"
 #endif
@@ -89,7 +87,7 @@ static void skipLauncher() {
   snprintf(sessionStamp, sizeof(sessionStamp), "%04u%02u%02u_%02u%02u%02u", now.wYear, now.wMonth, now.wDay, now.wHour,
     now.wMinute, now.wSecond);
   openSessionLog(folder + "\\" + pluginsFolderName, pluginName, sessionStamp);
-  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s launcher=%s", launcherSkipVersion, ankhPluginsBuildCommit,
+  writeLogLine("INFO", "sessionStart version=%s buildCommit=%s launcher=%s", launcherSkipVersion, buildCommit,
     executablePath().c_str());
   const std::string gamePath = folder + "\\" + game.executableName;
   std::string commandLine = "\"" + gamePath + "\"";

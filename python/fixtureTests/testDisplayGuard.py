@@ -168,7 +168,8 @@ class DisplayGuardTest(Direct3DFixtureTest):
       "height": str(world[1])})
     restyled = self.logged("display-guard", "gameWindowRestyled")
     self.assertEqual([entry["applied"] for entry in restyled], [f"0x{self.borderlessStyle() | styleVisible:08X}"] * 2)
-    self.assertEqual(len(self.logged("display-guard", "gameWindowMoveReplaced")), 2)
+    # The game's two moves, and the one its login screens make with a SetWindowPos they looked up by name.
+    self.assertEqual(len(self.logged("display-guard", "gameWindowMoveReplaced")), 3)
     self.assertTheWindowCoversTheMonitor()
 
   def testALibraryThatTakesTheWindowOverAndGivesItBackLeavesDisplayGuardInCharge(self):
